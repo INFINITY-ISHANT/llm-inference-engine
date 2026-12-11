@@ -14,15 +14,16 @@ Why per-step latency?
 
 Correctness policy (read this, it applies to the whole project):
     - Exact-match gates (torch.equal on token ids) run in float32.
-    - In bfloat16 two correct implementations can legitimately differ, because
-      different tensor shapes use different reduction orders and near-tied
-      logits can flip the argmax. So in bf16 we only REPORT the first
-      divergence index, we do not assert on it.
+    - In bfloat16/float16 two correct implementations can legitimately differ,
+      because different tensor shapes use different reduction orders and
+      near-tied logits can flip the argmax. So in half precision we only REPORT
+      the first divergence index, we do not assert on it.
     - Greedy decoding (argmax) is used strictly for deterministic testing.
 """
 
 import argparse
 import csv
+import gc
 from pathlib import Path
 from typing import List, Tuple
 
@@ -30,6 +31,23 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
+
+
+def resolve_half_dtype(choice: str) -> torch.dtype:
+    """Pick bfloat16 on Ampere+ GPUs, or float16 on GPUs without native bf16 (e.g. Colab T4)."""
+    if choice == "bf16":
+        return torch.bfloat16
+    if choice == "fp16":
+        return torch.float16
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    print("[INFO] GPU does not support native bfloat16 (e.g. Colab T4); using float16 instead.")
+    return torch.float16
+
+
+def _resolve_pad_token_id(model: AutoModelForCausalLM) -> int:
+    eos = model.config.eos_token_id
+    return eos[0] if isinstance(eos, list) else eos
 
 
 def make_prompt_ids(tokenizer, target_len: int, device: torch.device) -> torch.Tensor:
@@ -111,7 +129,7 @@ def reference_generate(
         temperature=None,
         top_p=None,
         top_k=None,
-        pad_token_id=model.config.eos_token_id,
+        pad_token_id=_resolve_pad_token_id(model),
         use_cache=True,
     )
 
@@ -126,7 +144,7 @@ def verify_against_hf(
     """Check that naive_greedy_generate matches Hugging Face greedy output.
 
     exact=True  (use with a float32 model): assert token-for-token equality.
-    exact=False (bfloat16 model): print the first divergence index only.
+    exact=False (half-precision model): print the first divergence index only.
     """
     hf_out = reference_generate(model, input_ids, max_new_tokens)
     ours_out, _, _, _ = naive_greedy_generate(model, input_ids, max_new_tokens)
@@ -140,8 +158,9 @@ def verify_against_hf(
         )
         print("[PASS] float32: output matches Hugging Face greedy decoding exactly.")
     else:
+        dtype = next(model.parameters()).dtype
         status = "identical" if div == -1 else f"first divergence at index {div}"
-        print(f"[INFO] bfloat16 vs HF: {status} (informational, not asserted).")
+        print(f"[INFO] {dtype} vs HF: {status} (informational, not asserted).")
 
 
 def load_model(name: str, dtype: torch.dtype, device: torch.device):
@@ -159,6 +178,12 @@ def main() -> None:
         "--prompt-lens", type=int, nargs="+", default=[64, 256, 1024, 2048, 4096]
     )
     parser.add_argument(
+        "--dtype",
+        choices=["auto", "bf16", "fp16"],
+        default="auto",
+        help="Benchmark dtype (auto picks bf16 if supported, else fp16 for GPUs like Colab T4).",
+    )
+    parser.add_argument(
         "--step-csv",
         type=str,
         default=None,
@@ -170,7 +195,7 @@ def main() -> None:
         parser.error("--max-new-tokens must be >= 2 to measure decode throughput.")
 
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU required for Week 1 benchmarks.")
+        raise RuntimeError("CUDA GPU required for Week 1 benchmarks (use Colab T4 or Linux/WSL2 GPU).")
 
     device = torch.device("cuda")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -180,15 +205,16 @@ def main() -> None:
     model32 = load_model(args.model, torch.float32, device)
     verify_against_hf(model32, make_prompt_ids(tokenizer, 32, device), 16, exact=True)
     del model32
+    gc.collect()
     torch.cuda.empty_cache()
 
-    # 2) Benchmark in bfloat16 (what we will actually serve).
-    dtype = torch.bfloat16
+    # 2) Benchmark in half precision (bf16 on Ampere+, fp16 on T4).
+    dtype = resolve_half_dtype(args.dtype)
     print(f"\nLoading {args.model} on {torch.cuda.get_device_name(0)} ({dtype})...")
     model = load_model(args.model, dtype, device)
     verify_against_hf(model, make_prompt_ids(tokenizer, 32, device), 16, exact=False)
 
-    print("\n--- Naive Baseline (No KV Cache) ---")
+    print(f"\n--- Naive Baseline (No KV Cache, {dtype}) ---")
     header = (
         f"{'Prompt Len':>10} | {'New Toks':>8} | {'TTFT (ms)':>10} | "
         f"{'Decode (tok/s)':>14} | {'last step (ms)':>14}"

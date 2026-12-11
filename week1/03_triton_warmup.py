@@ -29,7 +29,8 @@ Common mistakes (read before debugging for an hour):
 
 Debugging tip: run with TRITON_INTERPRET=1 to execute kernels in a slow Python
 interpreter where you can use print() and a debugger. When TRITON_INTERPRET=1
-is set, this script automatically uses tiny test shapes and skips benchmarks.
+is set, this script automatically uses tiny test shapes, skips benchmarks, and
+can run on CPU if no CUDA GPU is available.
 
 References:
     - Triton Puzzles (do these first, ~2-3 hours): https://github.com/srush/Triton-Puzzles
@@ -44,6 +45,12 @@ import os
 import torch
 import triton
 import triton.language as tl
+
+
+def _require_cuda(tensor: torch.Tensor, name: str = "Input") -> None:
+    """Enforce CUDA tensors during normal runs; allow CPU when TRITON_INTERPRET=1."""
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        assert tensor.is_cuda, f"{name} must be on CUDA."
 
 
 # =============================================================================
@@ -70,7 +77,8 @@ def add_kernel(
 
 def triton_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Host wrapper that allocates output and launches `add_kernel`."""
-    assert x.is_cuda and y.is_cuda, "Inputs must be on CUDA."
+    _require_cuda(x, "x")
+    _require_cuda(y, "y")
     assert x.shape == y.shape, "Input shapes must match."
 
     output = torch.empty_like(x)
@@ -122,7 +130,8 @@ def fused_softmax_kernel(
 
 def triton_softmax(x: torch.Tensor) -> torch.Tensor:
     """Host wrapper for `fused_softmax_kernel` on 2D tensors."""
-    assert x.is_cuda and x.ndim == 2, "Input must be a 2D CUDA tensor."
+    _require_cuda(x, "x")
+    assert x.ndim == 2, "Input must be a 2D tensor."
     n_rows, n_cols = x.shape
 
     # Next power of 2 >= n_cols so the whole row fits in one Triton block
@@ -183,7 +192,8 @@ def online_softmax_kernel(
 
 def triton_online_softmax(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
     """Host wrapper. Rows can be any length, block_size is fixed and small."""
-    assert x.is_cuda and x.ndim == 2, "Input must be a 2D CUDA tensor."
+    _require_cuda(x, "x")
+    assert x.ndim == 2, "Input must be a 2D tensor."
     n_rows, n_cols = x.shape
     output = torch.empty_like(x)
     # TODO 6: launch `online_softmax_kernel[(n_rows,)](...)` with BLOCK_SIZE=block_size, then return output.
@@ -253,9 +263,12 @@ def triton_paged_gather(
     max_ctx: int,
 ) -> torch.Tensor:
     """Host wrapper. Returns (num_seqs, max_ctx, kv_heads, head_dim)."""
-    assert pool.is_cuda and pool.is_contiguous() and pool.ndim == 4
-    assert block_table.is_cuda and block_table.is_contiguous() and block_table.ndim == 2
-    assert context_lens.is_cuda and context_lens.ndim == 1
+    _require_cuda(pool, "pool")
+    _require_cuda(block_table, "block_table")
+    _require_cuda(context_lens, "context_lens")
+    assert pool.is_contiguous() and pool.ndim == 4
+    assert block_table.is_contiguous() and block_table.ndim == 2
+    assert context_lens.ndim == 1
     num_blocks, page, kv_heads, head_dim = pool.shape
     num_seqs, max_blocks = block_table.shape
     row_elems = kv_heads * head_dim
@@ -386,7 +399,7 @@ def run_benchmarks(device: torch.device) -> None:
     )
 
     # Softmax across column widths. Compare against your GPU's peak bandwidth
-    # (L40S PCIe ~864 GB/s, A100 SXM ~2039 GB/s, H100 SXM ~3350 GB/s).
+    # (Colab T4 ~300 GB/s, RTX 4060 Laptop ~256 GB/s, L40S ~864 GB/s, A100 SXM ~2039 GB/s).
     M = 4096
     header = (
         f"{'Cols (N)':>10} | {'Naive (GB/s)':>13} | {'Torch (GB/s)':>13} | "
@@ -439,9 +452,17 @@ def verify_and_benchmark() -> None:
     if interpret:
         print("[INFO] TRITON_INTERPRET=1 detected: using --tiny shapes and skipping benchmarks.")
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU required to run Triton kernels.")
-    device = torch.device("cuda")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif interpret:
+        print("[INFO] No CUDA GPU found; running TRITON_INTERPRET=1 on CPU.")
+        device = torch.device("cpu")
+    else:
+        raise RuntimeError(
+            "CUDA GPU required to run Triton kernels (use Colab T4, Linux/WSL2 GPU, "
+            "or set TRITON_INTERPRET=1 for tiny CPU debugging)."
+        )
+
     run_correctness(device, tiny=tiny, skip_paged=args.skip_paged)
     if not only_correctness:
         run_benchmarks(device)

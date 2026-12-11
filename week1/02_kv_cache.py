@@ -20,11 +20,12 @@ Part C (your cache, real model):
     It must reproduce HF logits and HF greedy tokens. This is the seed of the
     Week 2 model runner, so everything downstream depends on it.
 
-Correctness policy: exact-match gates run in float32. In bfloat16 we only
-report how far we are from the reference.
+Correctness policy: exact-match gates run in float32. In bfloat16/float16 we
+only report how far we are from the reference.
 """
 
 import argparse
+import gc
 import math
 from typing import List, Tuple
 
@@ -33,6 +34,23 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
+
+
+def resolve_half_dtype(choice: str) -> torch.dtype:
+    """Pick bfloat16 on Ampere+ GPUs, or float16 on GPUs without native bf16 (e.g. Colab T4)."""
+    if choice == "bf16":
+        return torch.bfloat16
+    if choice == "fp16":
+        return torch.float16
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    print("[INFO] GPU does not support native bfloat16 (e.g. Colab T4); using float16 instead.")
+    return torch.float16
+
+
+def _resolve_pad_token_id(model: AutoModelForCausalLM) -> int:
+    eos = model.config.eos_token_id
+    return eos[0] if isinstance(eos, list) else eos
 
 
 # =============================================================================
@@ -321,8 +339,8 @@ def apply_rope(
     #   c = cos[positions].to(x.dtype)[None, None]  # (1, 1, s, head_dim), same for sin
     #   rotate_half(x) = cat([-x[..., d/2:], x[..., :d/2]], dim=-1)
     #   return x * c + rotate_half(x) * s
-    # Cast `cos`/`sin` to `x.dtype` so bfloat16 runs (Week 2+) do not silently upcast
-    # or hit dtype mismatches against bfloat16 caches.
+    # Cast `cos`/`sin` to `x.dtype` so half-precision runs (bf16/fp16) do not silently
+    # upcast or hit dtype mismatches against half-precision caches.
     # The decode step must pass positions = [cache.seq_len], NOT [0]. Forgetting
     # this is the most common bug: outputs look plausible but drift from HF.
     raise NotImplementedError("Implement apply_rope")
@@ -389,7 +407,7 @@ def test_part_c(model_name: str, tokenizer, device: torch.device) -> None:
         temperature=None,
         top_p=None,
         top_k=None,
-        pad_token_id=hf.config.eos_token_id,
+        pad_token_id=_resolve_pad_token_id(hf),
     )
     my_out = mine.greedy_generate(ids, n_new)
     assert torch.equal(hf_out, my_out), (
@@ -413,6 +431,12 @@ def main() -> None:
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--prompt-lens", type=int, nargs="+", default=[64, 256, 1024, 2048, 4096])
     parser.add_argument(
+        "--dtype",
+        choices=["auto", "bf16", "fp16"],
+        default="auto",
+        help="Benchmark dtype (auto picks bf16 if supported, else fp16 for GPUs like Colab T4).",
+    )
+    parser.add_argument(
         "--only-part-b",
         action="store_true",
         help="Run only the Part B unit tests (works on CPU).",
@@ -429,7 +453,9 @@ def main() -> None:
         return
 
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU required for Part A benchmarks and Part C.")
+        raise RuntimeError(
+            "CUDA GPU required for Part A benchmarks and Part C (use Colab T4 or Linux/WSL2 GPU)."
+        )
 
     device = torch.device("cuda")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -437,9 +463,10 @@ def main() -> None:
     if not args.skip_part_c:
         print()
         test_part_c(args.model, tokenizer, device)
+        gc.collect()
         torch.cuda.empty_cache()
 
-    # Exact correctness gate for Part A: run in float32 and free VRAM before loading bf16.
+    # Exact correctness gate for Part A: run in float32 and free VRAM before loading half precision.
     print(f"\nLoading {args.model} in float32 for the Part A exact correctness gate...")
     model32 = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32).to(device).eval()
     warmup_ids = make_prompt_ids(tokenizer, 32, device)
@@ -452,21 +479,22 @@ def main() -> None:
         temperature=None,
         top_p=None,
         top_k=None,
-        pad_token_id=model32.config.eos_token_id,
+        pad_token_id=_resolve_pad_token_id(model32),
         use_cache=True,
     )
     ours_out, _, _, _ = cached_greedy_generate(model32, warmup_ids, max_new_tokens=16)
     assert torch.equal(ours_out, hf_out), "Part A output does not match Hugging Face (float32)!"
     print("[PASS] Part A: cached loop matches Hugging Face greedy decoding exactly (float32).")
     del model32
+    gc.collect()
     torch.cuda.empty_cache()
 
-    # Benchmark in bfloat16.
-    dtype = torch.bfloat16
+    # Benchmark in half precision (bf16 on Ampere+, fp16 on T4).
+    dtype = resolve_half_dtype(args.dtype)
     print(f"\nLoading {args.model} on {torch.cuda.get_device_name(0)} ({dtype})...")
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
 
-    print("\n--- KV-Cached Baseline (bfloat16) ---")
+    print(f"\n--- KV-Cached Baseline ({dtype}) ---")
     print(f"{'Prompt Len':>10} | {'New Toks':>8} | {'TTFT (ms)':>10} | {'Decode (tok/s)':>14}")
     print("-" * 52)
 
