@@ -318,9 +318,11 @@ def apply_rope(
 ) -> torch.Tensor:
     """x: (b, heads, s, head_dim). positions: (s,) ABSOLUTE positions of these tokens."""
     # TODO C3:
-    #   c = cos[positions][None, None]  # (1, 1, s, head_dim), same for sin
+    #   c = cos[positions].to(x.dtype)[None, None]  # (1, 1, s, head_dim), same for sin
     #   rotate_half(x) = cat([-x[..., d/2:], x[..., :d/2]], dim=-1)
     #   return x * c + rotate_half(x) * s
+    # Cast `cos`/`sin` to `x.dtype` so bfloat16 runs (Week 2+) do not silently upcast
+    # or hit dtype mismatches against bfloat16 caches.
     # The decode step must pass positions = [cache.seq_len], NOT [0]. Forgetting
     # this is the most common bug: outputs look plausible but drift from HF.
     raise NotImplementedError("Implement apply_rope")
@@ -379,8 +381,15 @@ def test_part_c(model_name: str, tokenizer, device: torch.device) -> None:
 
     n_new = 24
     hf_out = hf.generate(
-        ids, attention_mask=torch.ones_like(ids), max_new_tokens=n_new,
-        min_new_tokens=n_new, do_sample=False,
+        ids,
+        attention_mask=torch.ones_like(ids),
+        max_new_tokens=n_new,
+        min_new_tokens=n_new,
+        do_sample=False,
+        temperature=None,
+        top_p=None,
+        top_k=None,
+        pad_token_id=hf.config.eos_token_id,
     )
     my_out = mine.greedy_generate(ids, n_new)
     assert torch.equal(hf_out, my_out), (
@@ -403,9 +412,16 @@ def main() -> None:
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
     parser.add_argument("--max-new-tokens", type=int, default=64)
     parser.add_argument("--prompt-lens", type=int, nargs="+", default=[64, 256, 1024, 2048, 4096])
-    parser.add_argument("--only-part-b", action="store_true", help="Run only the Part B unit tests (works on CPU).")
+    parser.add_argument(
+        "--only-part-b",
+        action="store_true",
+        help="Run only the Part B unit tests (works on CPU).",
+    )
     parser.add_argument("--skip-part-c", action="store_true", help="Skip the Part C model test.")
     args = parser.parse_args()
+
+    if not args.only_part_b and args.max_new_tokens < 2:
+        parser.error("--max-new-tokens must be >= 2 to measure decode throughput.")
 
     # Part B unit tests are pure tensor math, so they are allowed to run on CPU.
     test_part_b()
@@ -421,23 +437,34 @@ def main() -> None:
     if not args.skip_part_c:
         print()
         test_part_c(args.model, tokenizer, device)
+        torch.cuda.empty_cache()
 
-    dtype = torch.bfloat16
-    print(f"\nLoading {args.model} on {torch.cuda.get_device_name(0)} ({dtype})...")
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
-
-    # Exact correctness gate for Part A: float32 copy.
+    # Exact correctness gate for Part A: run in float32 and free VRAM before loading bf16.
+    print(f"\nLoading {args.model} in float32 for the Part A exact correctness gate...")
     model32 = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32).to(device).eval()
     warmup_ids = make_prompt_ids(tokenizer, 32, device)
     hf_out = model32.generate(
-        warmup_ids, attention_mask=torch.ones_like(warmup_ids), max_new_tokens=16,
-        min_new_tokens=16, do_sample=False, use_cache=True,
+        warmup_ids,
+        attention_mask=torch.ones_like(warmup_ids),
+        max_new_tokens=16,
+        min_new_tokens=16,
+        do_sample=False,
+        temperature=None,
+        top_p=None,
+        top_k=None,
+        pad_token_id=model32.config.eos_token_id,
+        use_cache=True,
     )
     ours_out, _, _, _ = cached_greedy_generate(model32, warmup_ids, max_new_tokens=16)
     assert torch.equal(ours_out, hf_out), "Part A output does not match Hugging Face (float32)!"
     print("[PASS] Part A: cached loop matches Hugging Face greedy decoding exactly (float32).")
     del model32
     torch.cuda.empty_cache()
+
+    # Benchmark in bfloat16.
+    dtype = torch.bfloat16
+    print(f"\nLoading {args.model} on {torch.cuda.get_device_name(0)} ({dtype})...")
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
 
     print("\n--- KV-Cached Baseline (bfloat16) ---")
     print(f"{'Prompt Len':>10} | {'New Toks':>8} | {'TTFT (ms)':>10} | {'Decode (tok/s)':>14}")
@@ -447,8 +474,8 @@ def main() -> None:
         input_ids = make_prompt_ids(tokenizer, plen, device)
         cached_greedy_generate(model, input_ids, 2)  # warmup at this length
         _, ttft_ms, decode_ms, _ = cached_greedy_generate(model, input_ids, args.max_new_tokens)
-        decode_tokens = max(args.max_new_tokens - 1, 1)
-        tok_per_sec = decode_tokens / (decode_ms / 1000.0)
+        decode_tokens = args.max_new_tokens - 1
+        tok_per_sec = decode_tokens / (decode_ms / 1000.0) if decode_ms > 0 else float("nan")
         print(f"{plen:>10} | {args.max_new_tokens:>8} | {ttft_ms:>10.2f} | {tok_per_sec:>14.2f}")
 
 

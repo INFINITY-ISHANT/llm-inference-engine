@@ -108,6 +108,10 @@ def reference_generate(
         max_new_tokens=max_new_tokens,
         min_new_tokens=max_new_tokens,  # do not stop early at EOS
         do_sample=False,
+        temperature=None,
+        top_p=None,
+        top_k=None,
+        pad_token_id=model.config.eos_token_id,
         use_cache=True,
     )
 
@@ -162,6 +166,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.max_new_tokens < 2:
+        parser.error("--max-new-tokens must be >= 2 to measure decode throughput.")
+
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required for Week 1 benchmarks.")
 
@@ -182,8 +189,12 @@ def main() -> None:
     verify_against_hf(model, make_prompt_ids(tokenizer, 32, device), 16, exact=False)
 
     print("\n--- Naive Baseline (No KV Cache) ---")
-    print(f"{'Prompt Len':>10} | {'New Toks':>8} | {'TTFT (ms)':>10} | {'Decode (tok/s)':>14} | {'last step (ms)':>14}")
-    print("-" * 70)
+    header = (
+        f"{'Prompt Len':>10} | {'New Toks':>8} | {'TTFT (ms)':>10} | "
+        f"{'Decode (tok/s)':>14} | {'last step (ms)':>14}"
+    )
+    print(header)
+    print("-" * len(header))
 
     rows = []
     for plen in args.prompt_lens:
@@ -195,8 +206,8 @@ def main() -> None:
         _, ttft_ms, decode_ms, step_ms = naive_greedy_generate(
             model, input_ids, args.max_new_tokens
         )
-        decode_tokens = max(args.max_new_tokens - 1, 1)
-        tok_per_sec = decode_tokens / (decode_ms / 1000.0)
+        decode_tokens = args.max_new_tokens - 1
+        tok_per_sec = decode_tokens / (decode_ms / 1000.0) if decode_ms > 0 else float("nan")
         print(
             f"{plen:>10} | {args.max_new_tokens:>8} | {ttft_ms:>10.2f} | "
             f"{tok_per_sec:>14.2f} | {step_ms[-1]:>14.2f}"

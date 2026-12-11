@@ -12,7 +12,7 @@ Everyone codes against this file. If you want to change something here, open a P
 | D | head_dim (`config.head_dim`) | 128 | 128 |
 | P | page size (tokens per KV block) | 16 | 16 |
 
-Verify these against `config.json` before trusting this table.
+Verify these against `config.json` before trusting this table. Note that Qwen3 applies per-head RMSNorm (`q_norm`, `k_norm`) over `D` to Q and K before RoPE.
 
 ## 2. KV cache layout
 
@@ -29,7 +29,7 @@ Why this layout: one token's K for all heads is contiguous, so a page is one con
 ## 3. Block table and lengths
 
 ```
-block_tables:  (num_seqs, max_blocks_per_seq) int32, CUDA
+block_tables:  (num_seqs, max_blocks_per_seq) int32, CUDA, contiguous
 context_lens:  (num_seqs,) int32, CUDA     # number of tokens already in the cache (INCLUDING the token being decoded, see below)
 slot_mapping:  (num_new_tokens,) int64, CUDA   # flat slot id = block_id * P + offset, where to write each new K/V
 ```
@@ -61,11 +61,27 @@ For a multi-token query block (speculative verification, `q_len = k + 1`), the c
 
 ```python
 class ModelRunner:
-    def prefill(self, token_ids: list[list[int]], block_tables, slot_mapping) -> Tensor:   # logits (num_seqs, vocab), last position
-    def decode(self, last_tokens: Tensor, block_tables, context_lens, slot_mapping) -> Tensor:  # logits (num_seqs, vocab)
+    def prefill(
+        self,
+        input_ids: Tensor,      # (total_tokens,) int64, packed across sequences in the batch
+        positions: Tensor,      # (total_tokens,) int64, absolute RoPE position per token
+        cu_seqlens: Tensor,     # (num_seqs + 1,) int32, cumulative sequence boundaries
+        slot_mapping: Tensor,   # (total_tokens,) int64, flat KV pool slot for each token
+    ) -> Tensor:                # logits (num_seqs, vocab), last position of each sequence
+
+    def decode(
+        self,
+        last_tokens: Tensor,    # (num_seqs,) int64
+        positions: Tensor,      # (num_seqs,) int64, equals context_lens - 1
+        block_tables: Tensor,   # (num_seqs, max_blocks_per_seq) int32
+        context_lens: Tensor,   # (num_seqs,) int32
+        slot_mapping: Tensor,   # (num_seqs,) int64
+    ) -> Tensor:                # logits (num_seqs, vocab)
 ```
 
-- The runner owns weights and the KV pools. It never decides which sequence runs, that is the scheduler's job.
+- Prefill does not take `block_tables` because it attends over fresh K/V and writes directly into the pool through `slot_mapping` (add `block_tables` only if prefix caching is introduced later).
+- Passing packed 1D tensors (`input_ids`, `positions`, `cu_seqlens`) keeps ragged Python lists and CPU-to-GPU packing out of the hot path.
+- The runner owns weights and the KV pools. It never decides which sequence runs; that is the scheduler's job.
 - It returns logits, never tokens. Sampling (greedy for tests) lives outside, so speculative decoding can reuse the runner.
 - Weights load from `.safetensors` with the HF tensor names (the same names used in `02_kv_cache.py` Part C).
 
@@ -82,7 +98,11 @@ class BlockManager:
 
 Pool size is computed after a profiling forward pass: `num_blocks = floor((free_gpu_bytes * 0.9) / bytes_per_block)`, where `bytes_per_block = 2 * P * H_kv * D * dtype_bytes * L` (K and V, all layers).
 
-KV bytes per token, for planning: Qwen3-0.6B is about 112 KiB (28 * 8 * 128 * 2 * 2 bytes), Qwen3-8B is about 144 KiB (36 * 8 * 128 * 2 * 2 bytes). An 80 GB H100 holding 16 GB of 8B weights has room for roughly 400k cached tokens.
+KV bytes per token, for planning (bf16):
+- `Qwen3-0.6B`: ~112 KiB/token (`28 * 8 * 128 * 2 * 2` bytes)
+- `Qwen3-8B`: ~144 KiB/token (`36 * 8 * 128 * 2 * 2` bytes)
+- On a 48 GB L40S (`l40` partition) holding ~16 GB of 8B weights, roughly 28 GB remains for KV blocks (~200k cached tokens at 0.9 utilization).
+- On an 80 GB DGX / A100 node holding ~16 GB of 8B weights, roughly 58 GB remains (~400k cached tokens).
 
 ## 7. Scheduler
 
@@ -94,13 +114,15 @@ KV bytes per token, for planning: Qwen3-0.6B is about 112 KiB (28 * 8 * 128 * 2 
 
 - Exact token-match tests: float32.
 - bf16 tests: compare logits with tolerance, report first token divergence, do not assert exact tokens.
-- Kernel tests: compare against an fp32 PyTorch reference, tolerance chosen from the dtype (bf16 inputs: `atol=2e-2, rtol=2e-2` on outputs of unit scale is the loosest allowed, tighten if you can). Do not copy `atol=1e-2` blindly, it hides real bugs.
+- Kernel tests: compare against an fp32 PyTorch reference, with tolerance matched to dtype:
+  - fp32 inputs: `atol=1e-5, rtol=1e-4`
+  - bf16 inputs on unit-scale outputs: `atol=1e-2, rtol=1e-2` is the loosest allowed (tighten to `5e-3` where possible). Do not loosen tolerances blindly to make a failing kernel pass; larger errors usually hide real indexing, masking, or scaling bugs.
 - Mandatory adversarial kernel cases: `context_len = 1`; lengths not divisible by P; lengths exactly equal to a multiple of P; shuffled physical pages; mixed-length batches; `num_seqs = 1`.
 
 ## 9. CUDA graph rules (Week 4)
 
 - Capture only fixed shapes. Use batch-size buckets (1, 2, 4, 8, 16, ...) and pad.
-- All inputs (`q`, `block_tables`, `context_lens`, `slot_mapping`) live in static preallocated buffers. Copy new values into them before each replay.
+- All inputs (`q`, `positions`, `block_tables`, `context_lens`, `slot_mapping`) live in static preallocated buffers. Copy new values into them before each replay.
 - The Triton launch grid must be fixed at capture time. Size it for `max_blocks_per_seq`, and let the kernel read the true length from `context_lens`.
 - Compile and warm up every kernel before capture.
 - Speculative verification needs its own buckets for `q_len = k + 1`.
