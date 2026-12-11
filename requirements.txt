@@ -1,7 +1,7 @@
 # Install PyTorch matching your local CUDA version first:
 # https://pytorch.org/get-started/locally/
 torch>=2.5.0
-transformers>=4.51.0
+transformers>=4.56.0
 accelerate>=1.0.0
 safetensors>=0.4.5
 huggingface_hub>=0.26.0

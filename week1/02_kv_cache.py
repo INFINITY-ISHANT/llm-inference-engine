@@ -1,19 +1,32 @@
-"""Week 1, Checkpoint 2: KV-Cached Decoding and Manual Pre-Allocated Cache.
+"""Week 1, Checkpoint 2: KV-Cached Decoding, Manual Cache, and Your Own Qwen3 Forward.
 
-Part A:
-    Split autoregressive decoding into a prefill phase and a single-token
-    decode phase using `past_key_values`. Verify exact token match against
-    Hugging Face and compare throughput against Checkpoint 1.
+Part A (end to end, uses Hugging Face internals):
+    Split decoding into prefill + single-token decode using `past_key_values`.
+    Compare speed against Checkpoint 1. NOTE: this does not test YOUR cache,
+    it only shows what a cache buys you.
 
-Part B:
-    Implement a standalone pre-allocated `StaticKVCache` and a single-step
-    Grouped Query Attention (GQA) decode function in pure PyTorch. This builds
-    the exact memory layout intuition needed for PagedAttention in Week 2.
+Part B (your cache, unit tests on random tensors):
+    A pre-allocated `StaticKVCache` and a causal GQA attention step that works
+    for ANY q_len with ANY amount of cached history. That includes:
+        - prefill (q_len > 1, empty cache)
+        - single-token decode (q_len == 1)
+        - chunked prefill (q_len > 1, NON-empty cache)
+        - speculative verification (a small block of k+1 tokens on top of a cache)
+    The last two are why the causal mask must be offset by the cache length.
+
+Part C (your cache, real model):
+    Write your own Qwen3 forward pass (RMSNorm, per-head Q/K norm, RoPE, GQA,
+    SwiGLU) that loads weights from the HF model and uses YOUR StaticKVCache.
+    It must reproduce HF logits and HF greedy tokens. This is the seed of the
+    Week 2 model runner, so everything downstream depends on it.
+
+Correctness policy: exact-match gates run in float32. In bfloat16 we only
+report how far we are from the reference.
 """
 
 import argparse
 import math
-from typing import Tuple
+from typing import List, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -31,8 +44,10 @@ def cached_greedy_generate(
     model: AutoModelForCausalLM,
     input_ids: torch.Tensor,
     max_new_tokens: int,
-) -> Tuple[torch.Tensor, float, float]:
+) -> Tuple[torch.Tensor, float, float, List[float]]:
     """Run greedy decoding with KV caching split into prefill + decode steps.
+
+    Always produces exactly `max_new_tokens` tokens (no early stop at EOS).
 
     Args:
         model: Loaded causal LM on GPU.
@@ -43,6 +58,7 @@ def cached_greedy_generate(
         generated_ids: Tensor of shape (1, prompt_len + max_new_tokens).
         ttft_ms: Time-to-first-token in milliseconds (prefill pass).
         decode_ms: Total decode time in milliseconds for the remaining tokens.
+        step_ms: Per-step latency in ms, length `max_new_tokens`.
     """
     # TODO A1 (Prefill):
     # Run ONE forward pass on the full `input_ids` with `use_cache=True`.
@@ -55,8 +71,9 @@ def cached_greedy_generate(
     #   - Feed ONLY the single most recent token `next_token` (shape (1, 1))
     #     along with `past_key_values=past_key_values` and `use_cache=True`.
     #   - Update `past_key_values = outputs.past_key_values`.
-    #   - Sample the next greedy token and append it.
-    # Time the entire decode loop as `decode_ms`.
+    #   - Take the next greedy token and append it.
+    # Time every step with a cuda Event pair (same pattern as 01_baseline.py)
+    # and synchronize ONCE at the end. `decode_ms` is the sum of steps 1..N-1.
     raise NotImplementedError("Implement cached_greedy_generate")
 
 
@@ -69,6 +86,10 @@ class StaticKVCache:
 
     Layout:
         k_cache, v_cache: (batch_size, num_kv_heads, max_seq_len, head_dim)
+
+    (Week 2 replaces this with fixed-size blocks addressed through a block
+    table. See INTERFACES.md. Notice how much of the logic below only cares
+    about "where do the old keys live", not about attention math.)
     """
 
     def __init__(
@@ -108,7 +129,7 @@ class StaticKVCache:
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """Expand KV heads to match query heads for Grouped Query Attention (GQA).
+    """REFERENCE ONLY: expand KV heads to match query heads (copies memory).
 
     Args:
         x: Tensor of shape (batch, num_kv_heads, seq_len, head_dim).
@@ -116,12 +137,16 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
 
     Returns:
         Tensor of shape (batch, num_kv_heads * n_rep, seq_len, head_dim).
+
+    This is what many tutorials do, and it is the wrong habit for decode:
+    decode is limited by how many bytes you read from memory, and this makes
+    n_rep copies of the whole cache. `gqa_attention_step` should NOT call it.
+    It exists so you can sanity check your grouped implementation against it.
     """
     if n_rep == 1:
         return x
-    # TODO B3:
-    # Expand each KV head `n_rep` times without unnecessary copies where possible,
-    # and reshape to (batch, num_kv_heads * n_rep, seq_len, head_dim).
+    # TODO B3 (short):
+    # `x[:, :, None].expand(b, kv, n_rep, s, d).reshape(b, kv * n_rep, s, d)`
     raise NotImplementedError("Implement repeat_kv")
 
 
@@ -131,7 +156,7 @@ def gqa_attention_step(
     v_new: torch.Tensor,
     cache: StaticKVCache,
 ) -> torch.Tensor:
-    """Run one causal GQA attention step (prefill or single-token decode) using StaticKVCache.
+    """One causal GQA attention step for ANY q_len on top of ANY cache length.
 
     Args:
         q:     (batch, num_q_heads, q_len, head_dim)
@@ -143,66 +168,225 @@ def gqa_attention_step(
         out:   (batch, num_q_heads, q_len, head_dim)
     """
     # TODO B4:
-    # 1. Update `cache` with (k_new, v_new) to get (k_all, v_all).
-    # 2. Expand KV heads with `repeat_kv` so K and V match `q.shape[1]`.
-    # 3. Compute scaled dot-product attention scores: (q @ k^T) / sqrt(head_dim).
-    # 4. If q_len > 1 (prefill), apply a causal mask so query i cannot attend to keys > i.
-    #    (For single-token decode where q_len == 1, the new token can attend to all cached keys.)
-    # 5. Softmax over the key dimension (in float32 for stability, then cast back) and multiply by V.
+    # 1. `past_len = cache.seq_len` BEFORE the update. Then update the cache with
+    #    (k_new, v_new) to get (k_all, v_all) of length total = past_len + q_len.
+    #
+    # 2. Do NOT copy K/V n_rep times. Instead group the queries:
+    #      q_g = q.view(b, num_kv_heads, n_rep, q_len, head_dim)
+    #    Query head h uses KV head h // n_rep, so heads 0..n_rep-1 share KV head 0, etc.
+    #    Then scores = einsum("bgrqd,bgkd->bgrqk", q_g, k_all) * head_dim ** -0.5
+    #    (K is read once per KV head, which is exactly what your Triton kernel will do.)
+    #
+    # 3. Causal mask, OFFSET by past_len. Query i sits at absolute position
+    #    past_len + i, so it may attend to keys 0 .. past_len + i:
+    #      mask = torch.tril(torch.ones(q_len, total, dtype=torch.bool, device=q.device),
+    #                        diagonal=past_len)
+    #      scores = scores.masked_fill(~mask, float("-inf"))
+    #    For q_len == 1 this mask is all True (decode sees everything).
+    #    A mask that only handles "empty cache" (diagonal=0) is the classic bug:
+    #    it silently breaks chunked prefill and speculative verification.
+    #
+    # 4. Softmax over the key dim in float32, cast back to q.dtype, then
+    #      out = einsum("bgrqk,bgkd->bgrqd", probs, v_all)
+    #    and reshape to (b, num_q_heads, q_len, head_dim).
     raise NotImplementedError("Implement gqa_attention_step")
 
 
-def test_part_b() -> None:
-    """Verify StaticKVCache + GQA decode matches full causal attention numerically."""
-    torch.manual_seed(42)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.float32
-
-    batch_size = 2
-    num_q_heads = 16   # Matches Qwen3-0.6B
-    num_kv_heads = 8   # Matches Qwen3-0.6B (2:1 GQA ratio)
-    head_dim = 64
-    prompt_len = 12
-    decode_steps = 8
-    total_len = prompt_len + decode_steps
-
-    q_full = torch.randn(batch_size, num_q_heads, total_len, head_dim, device=device, dtype=dtype)
-    k_full = torch.randn(batch_size, num_kv_heads, total_len, head_dim, device=device, dtype=dtype)
-    v_full = torch.randn(batch_size, num_kv_heads, total_len, head_dim, device=device, dtype=dtype)
-
-    # Reference: full causal attention computed all at once
-    n_rep = num_q_heads // num_kv_heads
+def _reference_full_attention(q_full, k_full, v_full):
+    """Full causal attention over the whole sequence, via SDPA + repeat_interleave."""
+    n_rep = q_full.shape[1] // k_full.shape[1]
     k_ref = k_full.repeat_interleave(n_rep, dim=1)
     v_ref = v_full.repeat_interleave(n_rep, dim=1)
-    out_ref = F.scaled_dot_product_attention(q_full, k_ref, v_ref, is_causal=True)
+    return F.scaled_dot_product_attention(q_full, k_ref, v_ref, is_causal=True)
 
-    # Cached execution: prefill prompt_len tokens, then decode 1 token at a time
-    cache = StaticKVCache(batch_size, num_kv_heads, max_seq_len=64, head_dim=head_dim, device=device, dtype=dtype)
-    outputs = []
 
-    out_prefill = gqa_attention_step(
-        q_full[:, :, :prompt_len, :],
-        k_full[:, :, :prompt_len, :],
-        v_full[:, :, :prompt_len, :],
-        cache,
+def _run_chunks(q_full, k_full, v_full, chunk_sizes, head_dim, max_seq_len=64):
+    """Feed the sequence through gqa_attention_step in the given chunk sizes."""
+    batch, _, total_len, _ = q_full.shape
+    assert sum(chunk_sizes) == total_len
+    cache = StaticKVCache(
+        batch, k_full.shape[1], max_seq_len=max_seq_len, head_dim=head_dim,
+        device=q_full.device, dtype=q_full.dtype,
     )
-    outputs.append(out_prefill)
-
-    for pos in range(prompt_len, total_len):
-        out_step = gqa_attention_step(
-            q_full[:, :, pos : pos + 1, :],
-            k_full[:, :, pos : pos + 1, :],
-            v_full[:, :, pos : pos + 1, :],
+    outs, pos = [], 0
+    for c in chunk_sizes:
+        outs.append(gqa_attention_step(
+            q_full[:, :, pos:pos + c],
+            k_full[:, :, pos:pos + c],
+            v_full[:, :, pos:pos + c],
             cache,
-        )
-        outputs.append(out_step)
+        ))
+        pos += c
+    return torch.cat(outs, dim=2)
 
-    out_cached = torch.cat(outputs, dim=2)
-    max_diff = (out_cached - out_ref).abs().max().item()
-    assert torch.allclose(out_cached, out_ref, atol=1e-5, rtol=1e-4), (
-        f"Part B mismatch! Max abs diff: {max_diff:.6e}"
+
+def test_part_b() -> None:
+    """Cache + GQA must match full causal attention for every chunking pattern."""
+    torch.manual_seed(42)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.float32  # exact-match gate, so float32
+
+    batch_size, num_q_heads, num_kv_heads = 2, 16, 8  # Qwen3-0.6B head counts (2:1 GQA)
+    prompt_len, decode_steps = 12, 8
+    total_len = prompt_len + decode_steps
+
+    # head_dim 64 and 128: Qwen3 uses 128, and a hard-coded 64 hides shape bugs.
+    for head_dim in (64, 128):
+        q_full = torch.randn(batch_size, num_q_heads, total_len, head_dim, device=device, dtype=dtype)
+        k_full = torch.randn(batch_size, num_kv_heads, total_len, head_dim, device=device, dtype=dtype)
+        v_full = torch.randn(batch_size, num_kv_heads, total_len, head_dim, device=device, dtype=dtype)
+        out_ref = _reference_full_attention(q_full, k_full, v_full)
+
+        patterns = {
+            "prefill + 1-token decode": [prompt_len] + [1] * decode_steps,
+            "chunked prefill (7, 5) + decode": [7, 5] + [1] * decode_steps,
+            "prefill + verify block of 3 + decode": [prompt_len, 3] + [1] * (decode_steps - 3),
+            "all single tokens": [1] * total_len,
+            "ragged chunks": [5, 1, 4, 2, 3, 1, 4],
+        }
+        for name, chunks in patterns.items():
+            out = _run_chunks(q_full, k_full, v_full, chunks, head_dim)
+            max_diff = (out - out_ref).abs().max().item()
+            assert torch.allclose(out, out_ref, atol=1e-5, rtol=1e-4), (
+                f"Part B mismatch (head_dim={head_dim}, {name})! Max abs diff: {max_diff:.6e}"
+            )
+        print(f"[PASS] Part B: head_dim={head_dim}, all {len(patterns)} chunking patterns match reference.")
+
+    # Cache overflow must be caught, not silently wrapped.
+    cache = StaticKVCache(1, 2, max_seq_len=4, head_dim=8, device=device, dtype=dtype)
+    kv = torch.randn(1, 2, 5, 8, device=device, dtype=dtype)
+    try:
+        cache.update(kv, kv)
+    except (AssertionError, ValueError, RuntimeError):
+        print("[PASS] Part B: overflow past max_seq_len is rejected.")
+    else:
+        raise AssertionError("StaticKVCache.update must reject writes past max_seq_len")
+
+
+# =============================================================================
+# Part C: Your own Qwen3 forward pass using YOUR cache
+# =============================================================================
+#
+# Qwen3 decoder layer, in order (all shapes for one sequence, b = batch):
+#
+#   h = x
+#   x = RMSNorm(x; input_layernorm.weight)
+#   q = q_proj(x).view(b, s, n_q_heads, head_dim)      # no bias
+#   k = k_proj(x).view(b, s, n_kv_heads, head_dim)
+#   v = v_proj(x).view(b, s, n_kv_heads, head_dim)
+#   q = RMSNorm(q; q_norm.weight)  # normalizes over head_dim, per head. Qwen3 specific!
+#   k = RMSNorm(k; k_norm.weight)
+#   (transpose to (b, heads, s, head_dim))
+#   q, k = RoPE(q, k, positions)   # applied AFTER the q/k norm
+#   attn = gqa_attention_step(q, k, v, cache[layer])
+#   x = h + o_proj(attn.transpose(1, 2).reshape(b, s, n_q_heads * head_dim))
+#   h = x
+#   x = RMSNorm(x; post_attention_layernorm.weight)
+#   x = h + down_proj(silu(gate_proj(x)) * up_proj(x))          # SwiGLU
+#
+# Model: embed_tokens -> N layers -> RMSNorm(model.norm) -> lm_head.
+# For 0.6B the lm_head weight is tied to embed_tokens (check config.tie_word_embeddings).
+# Read config.head_dim from the config: Qwen3 sets it explicitly and it is NOT
+# necessarily hidden_size // num_heads.
+# HF weight names look like: model.layers.{i}.self_attn.q_proj.weight, ...
+# Get them with `{k: v for k, v in hf_model.state_dict().items()}`.
+# (Week 2 loads straight from the .safetensors files instead. Same names.)
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """RMSNorm over the last dim. Compute in float32, cast back to x.dtype, THEN scale by weight."""
+    # TODO C1: y = x * rsqrt(mean(x^2, dim=-1, keepdim=True) + eps), then * weight.
+    raise NotImplementedError("Implement rms_norm")
+
+
+def build_rope_tables(
+    head_dim: int, max_pos: int, theta: float, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return cos, sin of shape (max_pos, head_dim), HF 'rotate_half' convention."""
+    # TODO C2:
+    #   inv_freq = 1.0 / theta ** (arange(0, head_dim, 2).float() / head_dim)   # (head_dim/2,)
+    #   freqs = outer(arange(max_pos).float(), inv_freq)                         # (max_pos, head_dim/2)
+    #   emb = cat([freqs, freqs], dim=-1)                                        # (max_pos, head_dim)
+    #   return emb.cos(), emb.sin()
+    # `theta`: older transformers expose `config.rope_theta`; recent ones (5.x)
+    # keep it in `config.rope_parameters["rope_theta"]`. Print the config and
+    # read it from whichever exists.
+    raise NotImplementedError("Implement build_rope_tables")
+
+
+def apply_rope(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, positions: torch.Tensor
+) -> torch.Tensor:
+    """x: (b, heads, s, head_dim). positions: (s,) ABSOLUTE positions of these tokens."""
+    # TODO C3:
+    #   c = cos[positions][None, None]  # (1, 1, s, head_dim), same for sin
+    #   rotate_half(x) = cat([-x[..., d/2:], x[..., :d/2]], dim=-1)
+    #   return x * c + rotate_half(x) * s
+    # The decode step must pass positions = [cache.seq_len], NOT [0]. Forgetting
+    # this is the most common bug: outputs look plausible but drift from HF.
+    raise NotImplementedError("Implement apply_rope")
+
+
+class MyQwen3:
+    """Minimal Qwen3 forward pass built from raw tensors and StaticKVCache."""
+
+    def __init__(self, hf_model: AutoModelForCausalLM, max_seq_len: int) -> None:
+        cfg = hf_model.config
+        self.cfg = cfg
+        self.max_seq_len = max_seq_len
+        self.device = next(hf_model.parameters()).device
+        self.dtype = next(hf_model.parameters()).dtype
+        self.sd = hf_model.state_dict()
+        self.n_layers = cfg.num_hidden_layers
+        self.n_q = cfg.num_attention_heads
+        self.n_kv = cfg.num_key_value_heads
+        self.head_dim = cfg.head_dim
+        self.eps = cfg.rms_norm_eps
+        # TODO C4: build rope tables once: self.cos, self.sin = build_rope_tables(...)
+        raise NotImplementedError("Finish MyQwen3.__init__")
+
+    def new_caches(self, batch_size: int) -> List[StaticKVCache]:
+        # TODO C5: one StaticKVCache per layer.
+        raise NotImplementedError("Implement new_caches")
+
+    @torch.inference_mode()
+    def forward(self, input_ids: torch.Tensor, caches: List[StaticKVCache]) -> torch.Tensor:
+        """input_ids: (b, s). Returns logits (b, s, vocab). Positions come from the cache length."""
+        # TODO C6: implement the layer recipe from the comment block above.
+        # Tip: write it for ONE layer first, check layer-0 output against
+        # hf_model.model.layers[0] with hooks, then loop.
+        raise NotImplementedError("Implement MyQwen3.forward")
+
+    @torch.inference_mode()
+    def greedy_generate(self, input_ids: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
+        # TODO C7: new_caches, one prefill forward, then 1-token decode forwards. Greedy argmax.
+        raise NotImplementedError("Implement MyQwen3.greedy_generate")
+
+
+@torch.inference_mode()
+def test_part_c(model_name: str, tokenizer, device: torch.device) -> None:
+    """Your Qwen3 must match HF: logits close, and greedy tokens identical (float32)."""
+    hf = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.float32).to(device).eval()
+    mine = MyQwen3(hf, max_seq_len=256)
+
+    ids = make_prompt_ids(tokenizer, 40, device)
+    ref_logits = hf(ids).logits
+    my_logits = mine.forward(ids, mine.new_caches(1))
+    max_diff = (ref_logits - my_logits).abs().max().item()
+    assert torch.allclose(ref_logits, my_logits, atol=1e-3, rtol=1e-3), (
+        f"Part C logits mismatch (prefill)! max abs diff {max_diff:.4e}"
     )
-    print(f"[PASS] Part B: StaticKVCache + GQA matches reference (max diff = {max_diff:.2e}).")
+    print(f"[PASS] Part C: prefill logits match HF (max diff {max_diff:.2e}).")
+
+    n_new = 24
+    hf_out = hf.generate(
+        ids, attention_mask=torch.ones_like(ids), max_new_tokens=n_new,
+        min_new_tokens=n_new, do_sample=False,
+    )
+    my_out = mine.greedy_generate(ids, n_new)
+    assert torch.equal(hf_out, my_out), (
+        f"Part C token mismatch!\nHF:   {hf_out[0, -n_new:].tolist()}\nMine: {my_out[0, -n_new:].tolist()}"
+    )
+    print("[PASS] Part C: float32 greedy tokens match HF exactly using YOUR cache.")
 
 
 def make_prompt_ids(tokenizer, target_len: int, device: torch.device) -> torch.Tensor:
@@ -218,42 +402,51 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
     parser.add_argument("--max-new-tokens", type=int, default=64)
-    parser.add_argument("--prompt-lens", type=int, nargs="+", default=[64, 256, 1024])
-    parser.add_argument("--only-part-b", action="store_true", help="Run only the Part B unit test.")
+    parser.add_argument("--prompt-lens", type=int, nargs="+", default=[64, 256, 1024, 2048, 4096])
+    parser.add_argument("--only-part-b", action="store_true", help="Run only the Part B unit tests (works on CPU).")
+    parser.add_argument("--skip-part-c", action="store_true", help="Skip the Part C model test.")
     args = parser.parse_args()
 
-    # Always run Part B unit test first
+    # Part B unit tests are pure tensor math, so they are allowed to run on CPU.
     test_part_b()
     if args.only_part_b:
         return
 
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU required for Part A benchmarks.")
+        raise RuntimeError("CUDA GPU required for Part A benchmarks and Part C.")
 
     device = torch.device("cuda")
-    dtype = torch.bfloat16
-
-    print(f"\nLoading {args.model} on {torch.cuda.get_device_name(0)} ({dtype})...")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype).to(device)
-    model.eval()
 
-    # Correctness check against HF generate
+    if not args.skip_part_c:
+        print()
+        test_part_c(args.model, tokenizer, device)
+
+    dtype = torch.bfloat16
+    print(f"\nLoading {args.model} on {torch.cuda.get_device_name(0)} ({dtype})...")
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
+
+    # Exact correctness gate for Part A: float32 copy.
+    model32 = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32).to(device).eval()
     warmup_ids = make_prompt_ids(tokenizer, 32, device)
-    hf_out = model.generate(warmup_ids, max_new_tokens=16, do_sample=False, use_cache=True)
-    ours_out, _, _ = cached_greedy_generate(model, warmup_ids, max_new_tokens=16)
-    assert torch.equal(ours_out, hf_out), "Part A output does not match Hugging Face!"
-    print("[PASS] Part A: Cached loop matches Hugging Face greedy decoding bit-for-bit.")
+    hf_out = model32.generate(
+        warmup_ids, attention_mask=torch.ones_like(warmup_ids), max_new_tokens=16,
+        min_new_tokens=16, do_sample=False, use_cache=True,
+    )
+    ours_out, _, _, _ = cached_greedy_generate(model32, warmup_ids, max_new_tokens=16)
+    assert torch.equal(ours_out, hf_out), "Part A output does not match Hugging Face (float32)!"
+    print("[PASS] Part A: cached loop matches Hugging Face greedy decoding exactly (float32).")
+    del model32
+    torch.cuda.empty_cache()
 
-    print("\n--- KV-Cached Baseline ---")
+    print("\n--- KV-Cached Baseline (bfloat16) ---")
     print(f"{'Prompt Len':>10} | {'New Toks':>8} | {'TTFT (ms)':>10} | {'Decode (tok/s)':>14}")
     print("-" * 52)
 
     for plen in args.prompt_lens:
         input_ids = make_prompt_ids(tokenizer, plen, device)
-        _, ttft_ms, decode_ms = cached_greedy_generate(
-            model, input_ids, args.max_new_tokens
-        )
+        cached_greedy_generate(model, input_ids, 2)  # warmup at this length
+        _, ttft_ms, decode_ms, _ = cached_greedy_generate(model, input_ids, args.max_new_tokens)
         decode_tokens = max(args.max_new_tokens - 1, 1)
         tok_per_sec = decode_tokens / (decode_ms / 1000.0)
         print(f"{plen:>10} | {args.max_new_tokens:>8} | {ttft_ms:>10.2f} | {tok_per_sec:>14.2f}")

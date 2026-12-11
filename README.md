@@ -4,13 +4,13 @@ Building a fast, single-GPU LLM inference engine from scratch in PyTorch and Tri
 
 Instead of wrapping existing serving frameworks, we implement the core systems primitives ourselves:
 - **Paged KV Cache & Continuous Batching** to eliminate memory fragmentation
-- **Custom Triton Kernels** for PagedAttention and quantized (INT4/INT8) matmuls
-- **EAGLE-style Speculative Decoding** to lower single-request latency
+- **Custom Triton Kernels** for PagedAttention decode and a W8A16 (INT8 weights, bf16 activations) matmul
+- **Draft-model Speculative Decoding** (Qwen3-0.6B drafting for Qwen3-8B, greedy verification) to lower single-request latency. EAGLE-style heads are a stretch goal only if a pretrained head exists
 - **Benchmarking Suite** measuring numerical correctness against PyTorch and throughput/latency against `vLLM`
 
 ## Prerequisites
 
-You do **not** need prior CUDA, Triton, or LLM serving experience. You will pick those up during the project.
+You do **not** need prior CUDA, Triton, or LLM serving experience. You will pick those up during the project. You will NOT write raw CUDA C++: all GPU kernels are in Triton, and CUDA graphs go through PyTorch.
 
 Before Week 1 starts, you should be comfortable with:
 - Writing clean Python and basic PyTorch (tensor indexing, broadcasting, shapes, running a forward pass)
@@ -26,18 +26,21 @@ Before Week 1 starts, you should be comfortable with:
 
 The goal of Week 1 is to understand *why* naive LLM generation is slow, measure it ourselves, and write our first working Triton kernels.
 
-### 1. Reading & Core Concepts (Days 1-2)
+### 1. Core Concepts 
+- [Attention Recap](https://www.youtube.com/watch?v=eo1BZCcFYvI) (focus on Q/K/V projections, causal masking, and the attention matrix)
+- [KV cache](https://www.youtube.com/watch?v=C_RnEVRvq7Y) (focus on how it avoids recomputing K/V for every token)
+- [High level understanding of inference engine](https://www.youtube.com/watch?v=I2QhfZ0aVmk&t=1521s) (focus on batching, KV cache, and speculative decoding)
 - **Why decoding is memory-bound:** Read [Transformer Inference Arithmetic](https://kipply.github.io/blog/transformer-inference-arithmetic/) (focus on KV cache sizing and FLOPs vs. memory bandwidth).
 - **How production serving fixes memory waste:** Read the [vLLM PagedAttention blog post](https://vllm.ai/blog/2023-06-20-vllm).
 - **How a minimal fast engine is structured:** Skim the codebase of [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) (~1,200 lines of Python) and the [gpt-fast blog post](https://pytorch.org/blog/accelerating-generative-ai-2/).
 - **Intro to GPU programming in Python:** Watch [GPU MODE Lecture 14: Practitioner's Guide to Triton](https://github.com/gpu-mode/lectures) or walk through the first two [Official Triton Tutorials](https://triton-lang.org/main/getting-started/tutorials/) (Vector Addition and Fused Softmax).
 
-### 2. Hands-On Checkpoints (Days 3-6)
+### 2. Hands-On Checkpoints (Days 3-5)
 All Week 1 tasks live in `week1/` and run on `Qwen/Qwen3-0.6B`:
 
-1. **Checkpoint 1 (`01_baseline.py`):** Write a naive autoregressive generation loop without KV caching. Measure Time-to-First-Token (TTFT) and tokens/sec across prompt lengths (64, 256, 1024 tokens) and verify why latency blows up quadratically.
-2. **Checkpoint 2 (`02_kv_cache.py`):** Implement a manual KV cache in pure PyTorch (pre-allocated buffer, no `transformers` magic) and assert that generated token IDs match Hugging Face `model.generate()` bit-for-bit on greedy decoding. Log the speedup.
-3. **Checkpoint 3 (`03_triton_warmup.py`):** Write and benchmark a Triton Vector Addition kernel and a Fused Softmax kernel against PyTorch, verifying outputs with `torch.allclose` and calculating achieved GPU memory bandwidth (GB/s).
+1. **Checkpoint 1 (`01_baseline.py`):** Write a naive autoregressive generation loop without KV caching. Measure Time-to-First-Token (TTFT) and tokens/sec across prompt lengths (64, 256, 1024 tokens) and verify why latency grows with sequence length (sweep up to 4096 tokens; short prompts are launch-overhead-bound and look flat).
+2. **Checkpoint 2 (`02_kv_cache.py`):** Implement a manual KV cache in pure PyTorch (pre-allocated buffer, offset causal mask, no-copy GQA), then write your own Qwen3 forward pass on top of it and assert that greedy token IDs match Hugging Face `model.generate()` exactly in float32. Log the speedup.
+3. **Checkpoint 3 (`03_triton_warmup.py`):** Write and benchmark Triton kernels (vector add, fused softmax, online softmax) against PyTorch, verifying outputs with `torch.allclose` and calculating achieved GPU memory bandwidth (GB/s). The paged-gather exercise is due by the end of Week 2.
 
 ### Week 1 Deliverable
 By the end of Week 1, every team member should have:
@@ -47,7 +50,10 @@ By the end of Week 1, every team member should have:
 
 ## Roadmap (Weeks 2-6)
 - **Week 2:** Model runner, block manager, continuous batching scheduler (MVP)
-- **Week 3:** Custom Triton PagedAttention kernel + numerical verification
-- **Week 4:** CUDA Graphs + INT8/INT4 quantized matmul kernels
-- **Week 5:** Speculative decoding integration + KV block rollback
+- **Week 3:** Triton decode-attention kernel on contiguous KV first, then the paged version; numerical verification against the PyTorch reference. The engine keeps running on the PyTorch reference until the kernel passes
+- **Week 4:** CUDA Graphs (via `torch.cuda.CUDAGraph`) + W8A16 INT8 matmul kernel (INT4 only if time remains)
+- **Week 5:** Draft-model speculative decoding integration + KV block rollback
 - **Week 6:** Full `Qwen3-8B` benchmarks against `vLLM` and final write-up
+## Ground rules
+
+See `AGENTS.md` for conventions (precision policy, testing, branching) and `INTERFACES.md` for module contracts. Every Triton kernel has a pure-PyTorch reference, and the engine must always run end to end with the reference.

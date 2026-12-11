@@ -1,12 +1,39 @@
-"""Week 1, Checkpoint 3: Triton Warmup Kernels (Vector Add & Fused Softmax).
+"""Week 1, Checkpoint 3: Triton Warmup Kernels.
 
-Goal:
-    Learn the Triton SPMD programming model (program IDs, pointer arithmetic,
-    block sizes, masking, and SRAM fusion) before writing PagedAttention in Week 3.
+Exercises:
+    1. Vector add                 (the Triton programming model)
+    2. Fused softmax              (one row per program, whole row in SRAM)
+    3. Online (tiled) softmax     (running max + running sum, any row length)
+    4. Paged gather               (read through a block table: the core trick of PagedAttention)
+
+Exercises 1-3 are required in Week 1. Exercise 4 is due by the end of Week 2.
+Exercises 3 and 4 are about 80% of the Week 3 PagedAttention decode kernel, so
+do not skip them.
+
+How to think about Triton:
+    You write ONE function that describes the work of ONE "program".
+    The launch grid says how many programs run, and each program asks
+    `tl.program_id(axis)` "which one am I?" to decide which tile of data is its job.
+    Inside a program, every value you touch is a whole block (a vector of
+    BLOCK_SIZE numbers), not a scalar. So `tl.load(ptr + offsets)` loads
+    BLOCK_SIZE elements at once.
+
+Common mistakes (read before debugging for an hour):
+    - Forgetting the mask on tl.load/tl.store: reads garbage or crashes on the
+      last, partial tile.
+    - Python `if` on data values. Use masks (`mask=`, `tl.where`) instead.
+    - Forgetting strides: a (rows, cols) tensor is not always contiguous.
+    - Using a non power-of-two size in tl.arange (it must be a power of two).
+    - Benchmarking without warmup (the first call compiles the kernel).
+
+Debugging tip: run with the environment variable TRITON_INTERPRET=1 to execute
+kernels in a slow Python interpreter where you can use print() and a debugger.
 
 References:
+    - Triton Puzzles (do these first, ~2-3 hours): https://github.com/srush/Triton-Puzzles
     - https://triton-lang.org/main/getting-started/tutorials/01-vector-add.html
     - https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html
+    - Online softmax paper: https://arxiv.org/abs/1805.02867
 """
 
 import torch
@@ -47,6 +74,7 @@ def triton_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     # TODO 2:
     # Define `grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)`
     # and launch `add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)`.
+    # Do not forget to `return output`.
     raise NotImplementedError("Launch add_kernel inside triton_add")
 
 
@@ -98,75 +126,261 @@ def triton_softmax(x: torch.Tensor) -> torch.Tensor:
 
     # TODO 4:
     # Launch `fused_softmax_kernel[(n_rows,)](...)` with appropriate strides and BLOCK_SIZE.
+    # Pass `x.stride(0)` and `output.stride(0)` as the row strides.
     # Hint: tune `num_warps` (e.g., 4 or 8) if you want to explore occupancy.
     raise NotImplementedError("Launch fused_softmax_kernel inside triton_softmax")
+
+
+# =============================================================================
+# Exercise 3: Online (Tiled) Softmax
+# =============================================================================
+#
+# Exercise 2 breaks when a row does not fit in one block (think 32k-long rows,
+# or attention over a long KV cache). The fix is to walk along the row in
+# tiles while keeping two running scalars:
+#
+#     m = max seen so far            l = sum of exp(x - m) seen so far
+#
+# When a new tile has max m_tile:
+#     m_new = max(m, m_tile)
+#     l     = l * exp(m - m_new) + sum(exp(tile - m_new))     # rescale the old sum!
+#     m     = m_new
+#
+# After the loop, a second pass writes exp(x - m) / l.
+# This is exactly the update used by FlashAttention and Flash-Decoding, with an
+# extra "multiply the running output by exp(m - m_new)" step for the V accumulator.
+# Paper: https://arxiv.org/abs/1805.02867
+
+@triton.jit
+def online_softmax_kernel(
+    input_ptr,
+    output_ptr,
+    input_row_stride,
+    output_row_stride,
+    n_cols,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """One program per row. BLOCK_SIZE is a TILE size, NOT >= n_cols."""
+    # TODO 5:
+    # 1. `row = tl.program_id(0)`; build row pointers like in Exercise 2.
+    # 2. Initialize scalars: `m = -float("inf")`, `l = 0.0`.
+    # 3. PASS 1: `for start in range(0, n_cols, BLOCK_SIZE):`
+    #      cols = start + tl.arange(0, BLOCK_SIZE); mask = cols < n_cols
+    #      tile = tl.load(row_ptr + cols, mask=mask, other=-float("inf"))
+    #      m_new = tl.maximum(m, tl.max(tile, axis=0))
+    #      l = l * tl.exp(m - m_new) + tl.sum(tl.exp(tile - m_new), axis=0)
+    #      m = m_new
+    #    (The first tile always has at least one real column, so m_new is finite
+    #    and you never compute -inf - -inf.)
+    # 4. PASS 2: loop over tiles again, load, and store `tl.exp(tile - m) / l`.
+    pass
+
+
+def triton_online_softmax(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
+    """Host wrapper. Rows can be any length, block_size is fixed and small."""
+    assert x.is_cuda and x.ndim == 2, "Input must be a 2D CUDA tensor."
+    n_rows, n_cols = x.shape
+    output = torch.empty_like(x)
+    # TODO 6: launch `online_softmax_kernel[(n_rows,)](...)` with BLOCK_SIZE=block_size, then return output.
+    raise NotImplementedError("Launch online_softmax_kernel")
+
+
+# =============================================================================
+# Exercise 4: Paged Gather (read through a block table)
+# =============================================================================
+#
+# PagedAttention stores each sequence's KV in fixed-size PAGES scattered
+# anywhere in a big pool. A block table maps (sequence, logical block) to a
+# physical page. Layout (see INTERFACES.md):
+#
+#     kv_pool:      (num_blocks, PAGE, kv_heads, head_dim)   contiguous
+#     block_table:  (num_seqs, max_blocks_per_seq) int32
+#     context_lens: (num_seqs,) int32
+#
+# Token t of sequence s lives at:
+#     page = block_table[s, t // PAGE],   slot = t % PAGE
+#     address = kv_pool[page, slot]       (a row of kv_heads * head_dim values)
+#
+# This exercise: copy those rows into a plain contiguous tensor
+#     out: (num_seqs, max_ctx, kv_heads, head_dim), zeros where t >= context_len.
+# The real attention kernel does the same address math, then does attention
+# on the loaded tile instead of storing it.
+
+@triton.jit
+def paged_gather_kernel(
+    pool_ptr,
+    block_table_ptr,
+    context_lens_ptr,
+    out_ptr,
+    max_blocks,        # block_table.shape[1]
+    row_elems,         # kv_heads * head_dim
+    stride_pool_block,
+    stride_pool_slot,
+    stride_bt_seq,
+    stride_out_seq,
+    stride_out_tok,
+    PAGE: tl.constexpr,
+    BLOCK_E: tl.constexpr,   # next power of two >= row_elems
+):
+    """Grid: (num_seqs, max_ctx). One program copies one token's K (or V) row."""
+    # TODO 7:
+    # 1. `seq = tl.program_id(0)`, `t = tl.program_id(1)`.
+    # 2. `ctx = tl.load(context_lens_ptr + seq)`.
+    #    Padding trick without a Python `if`: `limit = tl.where(t < ctx, row_elems, 0)`.
+    #    Valid tokens get limit = row_elems, padding tokens get 0 (so every lane is masked off).
+    # 3. `logical_block = tl.minimum(t // PAGE, max_blocks - 1)` (clamped so the
+    #    block-table read is always in bounds, even for padding tokens), `slot = t % PAGE`.
+    # 4. `phys = tl.load(block_table_ptr + seq * stride_bt_seq + logical_block).to(tl.int64)`
+    #    The int64 matters: phys * stride_pool_block overflows int32 once the pool
+    #    has more than 2^31 elements (a real bug at 8B scale).
+    # 5. `e = tl.arange(0, BLOCK_E)`; `emask = e < limit`
+    # 6. `src = pool_ptr + phys * stride_pool_block + slot * stride_pool_slot + e`
+    # 7. `vals = tl.load(src, mask=emask, other=0.0)`
+    # 8. `tl.store(out_ptr + seq * stride_out_seq + t * stride_out_tok + e, vals, mask=emask)`
+    #    (Padding positions are left as the zeros the host wrapper pre-filled.)
+    pass
+
+
+def triton_paged_gather(
+    pool: torch.Tensor,
+    block_table: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_ctx: int,
+) -> torch.Tensor:
+    """Host wrapper. Returns (num_seqs, max_ctx, kv_heads, head_dim)."""
+    assert pool.is_cuda and pool.is_contiguous() and pool.ndim == 4
+    num_blocks, page, kv_heads, head_dim = pool.shape
+    num_seqs, max_blocks = block_table.shape
+    row_elems = kv_heads * head_dim
+    out = torch.zeros(num_seqs, max_ctx, kv_heads, head_dim, device=pool.device, dtype=pool.dtype)
+    # TODO 8: launch with grid (num_seqs, max_ctx), PAGE=page, BLOCK_E=triton.next_power_of_2(row_elems).
+    # `out` is contiguous, so stride_out_seq = max_ctx * row_elems and stride_out_tok = row_elems.
+    # Then `return out`.
+    raise NotImplementedError("Launch paged_gather_kernel")
+
+
+def reference_paged_gather(pool, block_table, context_lens, max_ctx):
+    """Slow, obviously-correct PyTorch version. Keep this, Week 3 tests reuse it."""
+    num_blocks, page, kv_heads, head_dim = pool.shape
+    out = torch.zeros(block_table.shape[0], max_ctx, kv_heads, head_dim, device=pool.device, dtype=pool.dtype)
+    for s in range(block_table.shape[0]):
+        for t in range(int(context_lens[s])):
+            out[s, t] = pool[int(block_table[s, t // page]), t % page]
+    return out
+
+
+def make_paged_case(device, page=16, kv_heads=8, head_dim=128, ctx_lens=(1, 16, 17, 33, 5, 100)):
+    """Random pool + a block table with SHUFFLED physical pages and ragged lengths."""
+    ctx_lens_t = torch.tensor(ctx_lens, dtype=torch.int32, device=device)
+    blocks_per_seq = [-(-n // page) for n in ctx_lens]
+    max_blocks = max(blocks_per_seq)
+    num_blocks = sum(blocks_per_seq) + 7  # spare pages that no sequence owns
+    pool = torch.randn(num_blocks, page, kv_heads, head_dim, device=device, dtype=torch.float32)
+    perm = torch.randperm(num_blocks, device=device).tolist()
+    table = torch.zeros(len(ctx_lens), max_blocks, dtype=torch.int32, device=device)
+    i = 0
+    for s, nb in enumerate(blocks_per_seq):
+        for b in range(nb):
+            table[s, b] = perm[i]
+            i += 1
+    return pool, table, ctx_lens_t, max(ctx_lens)
 
 
 # =============================================================================
 # Verification & Bandwidth Benchmarks
 # =============================================================================
 
-def verify_and_benchmark() -> None:
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU required to run Triton kernels.")
-
-    device = torch.device("cuda")
-    print(f"Running Triton warmup on {torch.cuda.get_device_name(0)} (Triton {triton.__version__})\n")
-
-    # --- Test 1: Vector Add ---
+def run_correctness(device: torch.device) -> None:
     torch.manual_seed(0)
+
+    # --- Exercise 1: Vector Add ---
     size = 98_432  # Non-power-of-2 to test boundary masking
     x = torch.randn(size, device=device, dtype=torch.float32)
     y = torch.randn(size, device=device, dtype=torch.float32)
-
-    ref_add = x + y
     out_add = triton_add(x, y)
-    assert torch.allclose(out_add, ref_add), (
-        f"Vector add mismatch! Max diff: {(out_add - ref_add).abs().max().item()}"
+    assert torch.allclose(out_add, x + y), (
+        f"Vector add mismatch! Max diff: {(out_add - (x + y)).abs().max().item()}"
     )
     print("[PASS] Exercise 1: Triton Vector Add matches PyTorch.")
 
-    # Benchmark Vector Add on a large tensor (2^24 float32 elements = 64 MB per tensor)
+    # --- Exercise 2: Fused Softmax (irregular shape tests strides + column masking) ---
+    s_in = torch.randn(1823, 781, device=device, dtype=torch.float32)
+    out_sm = triton_softmax(s_in)
+    assert torch.allclose(out_sm, torch.softmax(s_in, dim=1), atol=1e-5, rtol=1e-4), (
+        f"Fused softmax mismatch! Max diff: {(out_sm - torch.softmax(s_in, dim=1)).abs().max().item()}"
+    )
+    print("[PASS] Exercise 2: Triton Fused Softmax matches PyTorch.")
+
+    # --- Exercise 3: Online Softmax (rows longer than one tile, tiny rows, huge logits) ---
+    for shape in [(1823, 781), (64, 50_000), (3, 1), (1, 129), (7, 128)]:
+        z = torch.randn(*shape, device=device, dtype=torch.float32) * 5
+        ref = torch.softmax(z, dim=1)
+        got = triton_online_softmax(z, block_size=128)
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-4), (
+            f"Online softmax mismatch for shape {shape}! Max diff: {(got - ref).abs().max().item()}"
+        )
+    big = torch.randn(4, 1000, device=device, dtype=torch.float32) * 100  # overflow check: exp(100) is inf without max-subtraction
+    assert torch.allclose(triton_online_softmax(big), torch.softmax(big, dim=1), atol=1e-5, rtol=1e-4), (
+        "Online softmax is not numerically stable for large logits!"
+    )
+    print("[PASS] Exercise 3: Triton Online Softmax matches PyTorch (incl. rows > 1 tile, large logits).")
+
+    # --- Exercise 4: Paged gather ---
+    # Cases: ragged lengths incl. 1, not divisible by PAGE, shuffled physical pages.
+    for page, kv_heads, head_dim in [(16, 8, 128), (16, 2, 32), (32, 8, 128)]:
+        pool, table, lens, max_ctx = make_paged_case(device, page, kv_heads, head_dim)
+        ref = reference_paged_gather(pool, table, lens, max_ctx)
+        got = triton_paged_gather(pool, table, lens, max_ctx)
+        assert torch.equal(got, ref), (
+            f"Paged gather mismatch (page={page}, kv_heads={kv_heads}, head_dim={head_dim})! "
+            f"Max diff: {(got - ref).abs().max().item()}"
+        )
+    print("[PASS] Exercise 4: Triton Paged Gather matches reference (shuffled pages, ragged lengths).")
+
+
+def run_benchmarks(device: torch.device) -> None:
+    print(f"\nRunning Triton benchmarks on {torch.cuda.get_device_name(0)} (Triton {triton.__version__})\n")
+
+    # Vector Add on a large tensor (2^24 float32 elements = 64 MB per tensor)
     big_n = 2**24
     bx = torch.randn(big_n, device=device, dtype=torch.float32)
     by = torch.randn(big_n, device=device, dtype=torch.float32)
-
-    ms_torch_add = triton.testing.do_bench(lambda: bx + by)
+    ms_torch_add = triton.testing.do_bench(lambda: bx + by)  # do_bench handles warmup + sync
     ms_triton_add = triton.testing.do_bench(lambda: triton_add(bx, by))
-    # 3 tensors touched: read x, read y, write output
-    bytes_add = 3 * bx.numel() * bx.element_size()
+    bytes_add = 3 * bx.numel() * bx.element_size()  # read x, read y, write output
     print(
         f"  Vector Add (N={big_n:,}) | "
         f"PyTorch: {bytes_add * 1e-9 / (ms_torch_add * 1e-3):7.1f} GB/s | "
         f"Triton: {bytes_add * 1e-9 / (ms_triton_add * 1e-3):7.1f} GB/s\n"
     )
 
-    # --- Test 2: Fused Softmax ---
-    # Irregular matrix dimensions to verify row strides and column masking
-    s_in = torch.randn(1823, 781, device=device, dtype=torch.float32)
-    ref_sm = torch.softmax(s_in, dim=1)
-    out_sm = triton_softmax(s_in)
-    assert torch.allclose(out_sm, ref_sm, atol=1e-5, rtol=1e-4), (
-        f"Fused softmax mismatch! Max diff: {(out_sm - ref_sm).abs().max().item()}"
-    )
-    print("[PASS] Exercise 2: Triton Fused Softmax matches PyTorch.")
-
-    # Benchmark Softmax across column widths
+    # Softmax across column widths. Compare against your GPU's peak bandwidth
+    # (H100 SXM is about 3350 GB/s; look up your exact card) to see how close you get.
     M = 4096
-    print(f"\n{'Cols (N)':>10} | {'Naive (GB/s)':>13} | {'Torch (GB/s)':>13} | {'Triton (GB/s)':>14}")
-    print("-" * 58)
-    for N in [256, 1024, 2048, 4096]:
+    print(f"{'Cols (N)':>10} | {'Naive (GB/s)':>13} | {'Torch (GB/s)':>13} | {'Fused (GB/s)':>13} | {'Online (GB/s)':>14}")
+    print("-" * 75)
+    for N in [256, 1024, 2048, 4096, 16384]:
         mat = torch.randn(M, N, device=device, dtype=torch.float32)
         bytes_sm = 2 * mat.numel() * mat.element_size()  # 1 read + 1 write ideal
 
-        ms_naive = triton.testing.do_bench(lambda: naive_softmax(mat))
-        ms_torch = triton.testing.do_bench(lambda: torch.softmax(mat, dim=1))
-        ms_triton = triton.testing.do_bench(lambda: triton_softmax(mat))
+        def gbps(fn):
+            return bytes_sm * 1e-9 / (triton.testing.do_bench(fn) * 1e-3)
 
-        gbps_naive = bytes_sm * 1e-9 / (ms_naive * 1e-3)
-        gbps_torch = bytes_sm * 1e-9 / (ms_torch * 1e-3)
-        gbps_triton = bytes_sm * 1e-9 / (ms_triton * 1e-3)
-        print(f"{N:>10} | {gbps_naive:>13.1f} | {gbps_torch:>13.1f} | {gbps_triton:>14.1f}")
+        print(
+            f"{N:>10} | {gbps(lambda: naive_softmax(mat)):>13.1f} | "
+            f"{gbps(lambda: torch.softmax(mat, dim=1)):>13.1f} | "
+            f"{gbps(lambda: triton_softmax(mat)):>13.1f} | "
+            f"{gbps(lambda: triton_online_softmax(mat)):>14.1f}"
+        )
+    print("\n(Online softmax reads each row twice, so its 'ideal' traffic is 1.5x higher than the number shown. Do not panic if it looks slower.)")
+
+
+def verify_and_benchmark() -> None:
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU required to run Triton kernels.")
+    device = torch.device("cuda")
+    run_correctness(device)
+    run_benchmarks(device)
 
 
 if __name__ == "__main__":

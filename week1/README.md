@@ -1,64 +1,73 @@
 # Week 1: Foundations, Profiling, and First Kernels
 
-This folder contains the three hands-on checkpoints for Week 1. Each script is a starter skeleton with `TODO` blocks and built-in checks. Finish them in order before moving on to the paged KV cache and scheduler in Week 2.
+This folder holds the hands-on checkpoints for Week 1. Each script is a starter skeleton with `TODO` blocks and built-in checks. Finish them in order before moving on to the paged KV cache and scheduler in Week 2.
 
-Default test model: `Qwen/Qwen3-0.6B` (28 layers, 16 query heads, 8 KV heads, ~1.5 GB in bfloat16).
+Default test model: `Qwen/Qwen3-0.6B` (28 layers, 16 query heads, 8 KV heads, head_dim 128, ~1.5 GB in bfloat16). Confirm the numbers by printing `model.config`.
 
 ## Setup
 
-Create a virtual environment and install the dependencies from the repo root:
+Use Linux (the cluster, or WSL2). From the repo root:
 
 ```bash
-pip install -r requirements.txt
-```
-
-Make sure PyTorch sees your GPU before starting:
-
-```bash
+python -m venv .venv && source .venv/bin/activate
+# install torch for your CUDA version first: https://pytorch.org/get-started/locally/
+pip install -r requirements-dev.txt
 python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 ```
+
+## Suggested order and time budget (Days 3-5, plus the Triton ramp)
+
+None of us has written GPU code before, so budget the ramp explicitly:
+
+1. **Triton ramp (about half a day, everyone, before Checkpoint 3):** do the first puzzles of [Triton Puzzles](https://github.com/srush/Triton-Puzzles) and watch the GPU MODE lecture on how GPUs run your code. A Triton kernel is one function describing the work of one "program". The grid launches many programs and each uses `tl.program_id` to pick its tile of data.
+2. **Checkpoint 1 and 2 (Part A, B):** pair up. One person writes, one reviews against the TODO comments.
+3. **Checkpoint 2 Part C and Checkpoint 3:** the model forward pass (Part C) is on the critical path for Week 2, so at least two people must finish it by Friday.
 
 ## Checkpoints
 
 ### 1. Naive Baseline and Profiling (`01_baseline.py`)
-Goal: Build an autoregressive greedy decoding loop **without** KV caching and measure how latency scales with prompt length.
+Goal: build an autoregressive greedy loop **without** KV caching and measure how latency scales with sequence length.
 
-What you will implement:
-- Naive decode loop that feeds the entire sequence back into the model at every step (`use_cache=False`).
-- Accurate GPU timing using `torch.cuda.synchronize()` and `torch.cuda.Event`.
-- Sweep across prompt lengths (`64`, `256`, `1024`) to measure Time-to-First-Token (TTFT) and decode throughput (tokens/sec).
+- Naive decode loop that feeds the entire sequence back at every step (`use_cache=False`).
+- Accurate GPU timing with CUDA events and one synchronize at the end.
+- Per-step latency (not just an average) and a sweep over prompt lengths 64, 256, 1024, 2048, 4096. At short lengths a 0.6B model is limited by kernel launch overhead, so the curve only bends upward at longer lengths. Use `--step-csv results/naive_steps.csv` and plot latency vs step.
+- Exact-match gate against Hugging Face runs in float32. In bf16 the script only reports the first divergence index.
 
-Run:
 ```bash
-python week1/01_baseline.py
+python week1/01_baseline.py --step-csv results/naive_steps.csv
 ```
 
-### 2. Manual KV Cache and GQA Attention (`02_kv_cache.py`)
-Goal: Understand how KV caching cuts decode complexity from quadratic to linear, verify exact numerical equivalence, and implement a pre-allocated KV buffer from scratch.
+### 2. Manual KV Cache, GQA Attention and Your Own Qwen3 (`02_kv_cache.py`)
+Goal: understand how KV caching changes decode cost, and own the model code you will build the engine on.
 
-What you will implement:
-- **Part A (End-to-End Cached Decode):** Split generation into a prefill pass and a single-token decode loop using `past_key_values`. Assert that generated token IDs match Hugging Face `model.generate(do_sample=False)` bit-for-bit, and compare tokens/sec against Checkpoint 1.
-- **Part B (Pre-Allocated Cache + GQA Attention):** Implement a standalone `StaticKVCache` tensor buffer with shape `(batch, num_kv_heads, max_seq_len, head_dim)` and a single-step Grouped Query Attention decode function. Pass the built-in `torch.allclose` test against full causal attention.
+- **Part A:** prefill + single-token decode with `past_key_values` (Hugging Face internals). Shows the speedup. Does not test your cache.
+- **Part B:** `StaticKVCache` and a GQA attention step that is correct for any `q_len` on any cache length. Tests cover prefill, decode, chunked prefill, and a verification block of 3 tokens, for head_dim 64 and 128. Runs on CPU too: `python week1/02_kv_cache.py --only-part-b`.
+- **Part C:** your own Qwen3 forward pass (RMSNorm, per-head Q/K norm, RoPE, GQA, SwiGLU) using your cache. Must match Hugging Face logits and float32 greedy tokens.
 
-Run:
 ```bash
 python week1/02_kv_cache.py
 ```
 
 ### 3. Triton Warmup Kernels (`03_triton_warmup.py`)
-Goal: Write your first two GPU kernels in Triton, verify them against PyTorch, and measure achieved memory bandwidth (GB/s).
+Goal: write your first GPU kernels, check them against PyTorch, and measure achieved memory bandwidth.
 
-What you will implement:
-- **Exercise 1 (Vector Add):** Write `add_kernel` and its launch wrapper, check exactness against `x + y`, and compute achieved GB/s.
-- **Exercise 2 (Fused Row-wise Softmax):** Write a numerically stable row-wise softmax kernel that loads each row into SRAM once instead of multiple HBM passes. Pass the irregular-shape correctness test `(1823, 781)` and compare bandwidth against naive PyTorch softmax and `torch.softmax`.
+- **Exercise 1:** vector add.
+- **Exercise 2:** fused row-wise softmax (irregular `(1823, 781)` shape).
+- **Exercise 3:** online softmax with a running max and sum, for rows longer than one tile. Same trick as FlashAttention and Flash-Decoding.
+- **Exercise 4 (due end of Week 2):** paged gather that reads through a block table. This is the address math of PagedAttention.
 
-Run:
 ```bash
 python week1/03_triton_warmup.py
+TRITON_INTERPRET=1 python week1/03_triton_warmup.py   # slow interpreter mode for debugging with print()
 ```
+
+(The interpreter needs CPU tensors for some versions. If it rejects CUDA tensors, debug on a tiny CPU case.)
 
 ## Week 1 Sign-Off Checklist
 
-- [ ] All assertions passing in `01_baseline.py`, `02_kv_cache.py`, and `03_triton_warmup.py`
-- [ ] A short table in your PR description comparing naive vs. KV-cached TTFT and tokens/sec across prompt lengths `64`, `256`, `1024`
-- [ ] Bandwidth numbers (GB/s) for your Triton Vector Add and Fused Softmax kernels vs. PyTorch
+- [ ] float32 exact-match gates pass in `01_baseline.py` and `02_kv_cache.py` (Parts A, B and C)
+- [ ] A short table in your PR description comparing naive vs. KV-cached TTFT and tokens/sec across prompt lengths 64 to 4096, plus the per-step latency plot, with the GPU model named
+- [ ] Bandwidth numbers (GB/s) for Triton vector add, fused softmax and online softmax vs. PyTorch, next to your GPU's peak bandwidth
+- [ ] Exercises 1-3 pass, Exercise 4 started
+- [ ] Each pod has written its definition of done for Week 2
+- [ ] `INTERFACES.md` reviewed and signed off by both tracks
