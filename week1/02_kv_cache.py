@@ -444,7 +444,7 @@ def apply_rope(
     # The decode step must pass positions = [cache.seq_len], NOT [0]. Forgetting
     # this is the most common bug: outputs look plausible but drift from HF.
 
-    # ---- DRAFT ------------------------------------------------------------
+    
     c = cos[positions].to(x.dtype)[None, None]  # (1, 1, s, head_dim)
     s = sin[positions].to(x.dtype)[None, None]
     half = x.shape[-1] // 2
