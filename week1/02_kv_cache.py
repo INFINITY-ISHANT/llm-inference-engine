@@ -92,7 +92,38 @@ def cached_greedy_generate(
     #   - Take the next greedy token and append it.
     # Time every step with a cuda Event pair (same pattern as 01_baseline.py)
     # and synchronize ONCE at the end. `decode_ms` is the sum of steps 1..N-1.
-    raise NotImplementedError("Implement cached_greedy_generate")
+
+   
+    events = []
+
+    # A1: prefill. One pass over the whole prompt fills the cache for every layer.
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    outputs = model(input_ids=input_ids, use_cache=True)
+    past_key_values = outputs.past_key_values
+    next_token = torch.argmax(outputs.logits[:, -1, :], dim=-1, keepdim=True)  # (1, 1)
+    end.record()
+    events.append((start, end))
+    generated = [next_token]
+
+    # A2: decode. Each step feeds ONE token; the cache supplies the history.
+    # HF works out the position of the new token from the cache length
+    for _ in range(max_new_tokens - 1):
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        outputs = model(
+            input_ids=next_token, past_key_values=past_key_values, use_cache=True
+        )
+        past_key_values = outputs.past_key_values
+        next_token = torch.argmax(outputs.logits[:, -1, :], dim=-1, keepdim=True)
+        end.record()
+        events.append((start, end))
+        generated.append(next_token)
+
+    torch.cuda.synchronize()
+    step_ms = [s.elapsed_time(e) for s, e in events]
+    generated_ids = torch.cat([input_ids] + generated, dim=-1)
+    return generated_ids, step_ms[0], sum(step_ms[1:]), step_ms
 
 
 # =============================================================================
@@ -124,7 +155,10 @@ class StaticKVCache:
         # TODO B1:
         # Pre-allocate `self.k_cache` and `self.v_cache` as zero tensors of shape
         # (batch_size, num_kv_heads, max_seq_len, head_dim) on `device` with `dtype`.
-        raise NotImplementedError("Allocate self.k_cache and self.v_cache")
+
+        shape = (batch_size, num_kv_heads, max_seq_len, head_dim)
+        self.k_cache = torch.zeros(shape, device=device, dtype=dtype)
+        self.v_cache = torch.zeros(shape, device=device, dtype=dtype)
 
     def update(
         self, k_new: torch.Tensor, v_new: torch.Tensor
@@ -143,7 +177,19 @@ class StaticKVCache:
         # 2. Copy `k_new` and `v_new` in-place into the next free slice along dim=2.
         # 3. Advance `self.seq_len`.
         # 4. Return slices `self.k_cache[:, :, :self.seq_len, :]` and `self.v_cache[:, :, :self.seq_len, :]`.
-        raise NotImplementedError("Implement StaticKVCache.update")
+
+        new_tokens = k_new.shape[2]
+        start, end = self.seq_len, self.seq_len + new_tokens
+        if end > self.max_seq_len:
+            raise ValueError(
+                f"KV cache overflow: {self.seq_len} cached + {new_tokens} new > max_seq_len={self.max_seq_len}"
+            )
+        # In-place copy into the pre-allocated buffer (no new memory).
+        self.k_cache[:, :, start:end, :].copy_(k_new)
+        self.v_cache[:, :, start:end, :].copy_(v_new)
+        self.seq_len = end
+        # Slicing returns VIEWS (no copy)
+        return self.k_cache[:, :, :end, :], self.v_cache[:, :, :end, :]
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -165,7 +211,9 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
         return x
     # TODO B3 (short):
     # `x[:, :, None].expand(b, kv, n_rep, s, d).reshape(b, kv * n_rep, s, d)`
-    raise NotImplementedError("Implement repeat_kv")
+    b, kv, s, d = x.shape
+    # expand() is free (a view), but reshape() of an expanded tensor must copy.
+    return x[:, :, None].expand(b, kv, n_rep, s, d).reshape(b, kv * n_rep, s, d)
 
 
 def gqa_attention_step(
@@ -207,7 +255,33 @@ def gqa_attention_step(
     # 4. Softmax over the key dim in float32, cast back to q.dtype, then
     #      out = einsum("bgrqk,bgkd->bgrqd", probs, v_all)
     #    and reshape to (b, num_q_heads, q_len, head_dim).
-    raise NotImplementedError("Implement gqa_attention_step")
+
+   
+    b, n_q, q_len, head_dim = q.shape
+    n_kv = k_new.shape[1]
+    n_rep = n_q // n_kv  # query heads per KV head (2 for Qwen3-0.6B)
+
+    # 1. history before adding these tokens.
+    past_len = cache.seq_len
+    k_all, v_all = cache.update(k_new, v_new)  # (b, n_kv, total, d)
+    total = past_len + q_len
+
+    # 2. Group query heads instead of copying K/V. The head dim splits cleanly
+    #    into (n_kv, n_rep), so query head h lands in group h // n_rep.
+    q_g = q.reshape(b, n_kv, n_rep, q_len, head_dim)
+    scores = torch.einsum("bgrqd,bgkd->bgrqk", q_g, k_all) * head_dim**-0.5
+    # scores: (b, n_kv, n_rep, q_len, total)
+
+    # 3. Causal mask offset by past_len
+    mask = torch.tril(
+        torch.ones(q_len, total, dtype=torch.bool, device=q.device), diagonal=past_len
+    )
+    scores = scores.masked_fill(~mask, float("-inf"))
+
+    # 4. Softmax in float32 for stability, then weight the values.
+    probs = torch.softmax(scores.float(), dim=-1).to(q.dtype)
+    out = torch.einsum("bgrqk,bgkd->bgrqd", probs, v_all)  # (b, n_kv, n_rep, q_len, d)
+    return out.reshape(b, n_q, q_len, head_dim)
 
 
 def _reference_full_attention(q_full, k_full, v_full):
@@ -313,7 +387,12 @@ def test_part_b() -> None:
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """RMSNorm over the last dim. Compute in float32, cast back to x.dtype, THEN scale by weight."""
     # TODO C1: y = x * rsqrt(mean(x^2, dim=-1, keepdim=True) + eps), then * weight.
-    raise NotImplementedError("Implement rms_norm")
+
+    
+    # normalize in fp32 -> cast back to x.dtype -> multiply by weight.
+    x32 = x.float()
+    x32 = x32 * torch.rsqrt(x32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return weight * x32.to(x.dtype)
 
 
 def build_rope_tables(
@@ -328,7 +407,28 @@ def build_rope_tables(
     # `theta`: older transformers expose `config.rope_theta`; recent ones (5.x)
     # keep it in `config.rope_parameters["rope_theta"]`. Print the config and
     # read it from whichever exists.
-    raise NotImplementedError("Implement build_rope_tables")
+
+    
+    # (theta itself is read from the config in MyQwen3.__init__, see _rope_theta.)
+    inv_freq = 1.0 / theta ** (
+        torch.arange(0, head_dim, 2, device=device).float() / head_dim
+    )  # (head_dim/2,)  pair i rotates at frequency theta^(-2i/d)
+    freqs = torch.outer(torch.arange(max_pos, device=device).float(), inv_freq)  # (max_pos, d/2)
+    # HF "rotate_half" convention pairs dim i with dim i + d/2 (not 2i with 2i+1),
+    # so the angle table is the frequencies repeated twice.
+    emb = torch.cat([freqs, freqs], dim=-1)  # (max_pos, head_dim)
+    return emb.cos(), emb.sin()
+
+
+def _rope_theta(cfg) -> float:
+    """rope_theta lives in different places depending on the transformers version."""
+    theta = getattr(cfg, "rope_theta", None)
+    if theta is None:
+        params = getattr(cfg, "rope_parameters", None) or {}
+        theta = params.get("rope_theta")
+    if theta is None:
+        raise ValueError("Could not find rope_theta in the config; print(cfg) and look for it.")
+    return float(theta)
 
 
 def apply_rope(
@@ -343,7 +443,13 @@ def apply_rope(
     # upcast or hit dtype mismatches against half-precision caches.
     # The decode step must pass positions = [cache.seq_len], NOT [0]. Forgetting
     # this is the most common bug: outputs look plausible but drift from HF.
-    raise NotImplementedError("Implement apply_rope")
+
+    # ---- DRAFT ------------------------------------------------------------
+    c = cos[positions].to(x.dtype)[None, None]  # (1, 1, s, head_dim)
+    s = sin[positions].to(x.dtype)[None, None]
+    half = x.shape[-1] // 2
+    rotated = torch.cat([-x[..., half:], x[..., :half]], dim=-1)  # rotate_half(x)
+    return x * c + rotated * s
 
 
 class MyQwen3:
@@ -362,11 +468,62 @@ class MyQwen3:
         self.head_dim = cfg.head_dim
         self.eps = cfg.rms_norm_eps
         # TODO C4: build rope tables once: self.cos, self.sin = build_rope_tables(...)
-        raise NotImplementedError("Finish MyQwen3.__init__")
+
+       
+        self.cos, self.sin = build_rope_tables(
+            self.head_dim, max_seq_len, _rope_theta(cfg), self.device
+        )
+        # lm_head is tied to embed_tokens on 0.6B. state_dict() usually still
+        # lists "lm_head.weight", but fall back to the embedding just in case.
+        self.lm_head = self.sd.get("lm_head.weight", self.sd["model.embed_tokens.weight"])
 
     def new_caches(self, batch_size: int) -> List[StaticKVCache]:
         # TODO C5: one StaticKVCache per layer.
-        raise NotImplementedError("Implement new_caches")
+
+        return [
+            StaticKVCache(
+                batch_size, self.n_kv, self.max_seq_len, self.head_dim, self.device, self.dtype
+            )
+            for _ in range(self.n_layers)
+        ]
+
+    def _w(self, name: str) -> torch.Tensor:
+        return self.sd[name]
+
+    def _layer(
+        self, i: int, x: torch.Tensor, positions: torch.Tensor, cache: StaticKVCache
+    ) -> torch.Tensor:
+        """One Qwen3 decoder layer. x: (b, s, hidden). Follows the recipe above line by line."""
+        p = f"model.layers.{i}."
+        b, s, _ = x.shape
+
+        # --- attention block ---
+        h = x
+        x = rms_norm(x, self._w(p + "input_layernorm.weight"), self.eps)
+        q = F.linear(x, self._w(p + "self_attn.q_proj.weight")).view(b, s, self.n_q, self.head_dim)
+        k = F.linear(x, self._w(p + "self_attn.k_proj.weight")).view(b, s, self.n_kv, self.head_dim)
+        v = F.linear(x, self._w(p + "self_attn.v_proj.weight")).view(b, s, self.n_kv, self.head_dim)
+
+        # Qwen3-specific: per-head RMSNorm over head_dim, BEFORE RoPE.
+        q = rms_norm(q, self._w(p + "self_attn.q_norm.weight"), self.eps)
+        k = rms_norm(k, self._w(p + "self_attn.k_norm.weight"), self.eps)
+
+        # (b, s, heads, d) -> (b, heads, s, d), the layout the cache and attention expect.
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q = apply_rope(q, self.cos, self.sin, positions)
+        k = apply_rope(k, self.cos, self.sin, positions)  # V never gets RoPE
+
+        attn = gqa_attention_step(q, k, v, cache)  # (b, n_q, s, d)
+        attn = attn.transpose(1, 2).reshape(b, s, self.n_q * self.head_dim)
+        x = h + F.linear(attn, self._w(p + "self_attn.o_proj.weight"))
+
+        # --- MLP block (SwiGLU) ---
+        h = x
+        x = rms_norm(x, self._w(p + "post_attention_layernorm.weight"), self.eps)
+        gate = F.linear(x, self._w(p + "mlp.gate_proj.weight"))
+        up = F.linear(x, self._w(p + "mlp.up_proj.weight"))
+        x = h + F.linear(F.silu(gate) * up, self._w(p + "mlp.down_proj.weight"))
+        return x
 
     @torch.inference_mode()
     def forward(self, input_ids: torch.Tensor, caches: List[StaticKVCache]) -> torch.Tensor:
@@ -374,12 +531,34 @@ class MyQwen3:
         # TODO C6: implement the layer recipe from the comment block above.
         # Tip: write it for ONE layer first, check layer-0 output against
         # hf_model.model.layers[0] with hooks, then loop.
-        raise NotImplementedError("Implement MyQwen3.forward")
+
+        
+        s = input_ids.shape[1]
+        # Absolute positions come from how many tokens are ALREADY cached.
+        # Prefill: 0..s-1. Decode: [past_len]. Chunked prefill: past_len..past_len+s-1.
+        past_len = caches[0].seq_len
+        positions = torch.arange(past_len, past_len + s, device=input_ids.device)
+
+        x = F.embedding(input_ids, self._w("model.embed_tokens.weight"))  # (b, s, hidden)
+        for i in range(self.n_layers):
+            x = self._layer(i, x, positions, caches[i])
+        x = rms_norm(x, self._w("model.norm.weight"), self.eps)
+        return F.linear(x, self.lm_head)  # (b, s, vocab)
 
     @torch.inference_mode()
     def greedy_generate(self, input_ids: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
         # TODO C7: new_caches, one prefill forward, then 1-token decode forwards. Greedy argmax.
-        raise NotImplementedError("Implement MyQwen3.greedy_generate")
+
+        
+        caches = self.new_caches(input_ids.shape[0])
+        logits = self.forward(input_ids, caches)  # prefill
+        next_token = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)  # (b, 1)
+        out = [input_ids, next_token]
+        for _ in range(max_new_tokens - 1):
+            logits = self.forward(next_token, caches)  # decode: one token, cache gives history
+            next_token = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+            out.append(next_token)
+        return torch.cat(out, dim=-1)
 
 
 @torch.inference_mode()

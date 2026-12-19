@@ -72,7 +72,13 @@ def add_kernel(
     # 3. Create a bounds mask `mask = offsets < n_elements`.
     # 4. Load x and y with `tl.load(..., mask=mask)`.
     # 5. Compute `output = x + y` and write back with `tl.store(..., mask=mask)`.
-    pass
+
+    pid = tl.program_id(axis=0) 
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)  
+    mask = offsets < n_elements  
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(output_ptr + offsets, x + y, mask=mask)
 
 
 def triton_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -88,7 +94,13 @@ def triton_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     # Define `grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)`
     # and launch `add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)`.
     # Do not forget to `return output`.
-    raise NotImplementedError("Launch add_kernel inside triton_add")
+
+    
+    def grid(meta):
+        return (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
+    add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
+    return output
 
 
 # =============================================================================
@@ -125,7 +137,18 @@ def fused_softmax_kernel(
     # 5. Subtract `tl.max(row, axis=0)` for numerical stability.
     # 6. Compute `numerator = tl.exp(row_minus_max)` and `denominator = tl.sum(numerator, axis=0)`.
     # 7. Store `numerator / denominator` to `output_ptr + row_idx * output_row_stride + col_offsets`.
-    pass
+
+   
+    row_idx = tl.program_id(0)
+    row_start_ptr = input_ptr + row_idx * input_row_stride
+    col_offsets = tl.arange(0, BLOCK_SIZE)
+    mask = col_offsets < n_cols
+    row = tl.load(row_start_ptr + col_offsets, mask=mask, other=-float("inf"))
+    row_minus_max = row - tl.max(row, axis=0)
+    numerator = tl.exp(row_minus_max)
+    denominator = tl.sum(numerator, axis=0)
+    out_ptrs = output_ptr + row_idx * output_row_stride + col_offsets
+    tl.store(out_ptrs, numerator / denominator, mask=mask)
 
 
 def triton_softmax(x: torch.Tensor) -> torch.Tensor:
@@ -142,7 +165,13 @@ def triton_softmax(x: torch.Tensor) -> torch.Tensor:
     # Launch `fused_softmax_kernel[(n_rows,)](...)` with appropriate strides and BLOCK_SIZE.
     # Pass `x.stride(0)` and `output.stride(0)` as the row strides.
     # Hint: tune `num_warps` (e.g., 4 or 8) if you want to explore occupancy.
-    raise NotImplementedError("Launch fused_softmax_kernel inside triton_softmax")
+
+    num_warps = 4 if BLOCK_SIZE <= 1024 else (8 if BLOCK_SIZE <= 4096 else 16)
+    fused_softmax_kernel[(n_rows,)](
+        x, output, x.stride(0), output.stride(0), n_cols,
+        BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps,
+    )
+    return output
 
 
 # =============================================================================
@@ -187,7 +216,31 @@ def online_softmax_kernel(
     #    (The first tile always has at least one real column, so m_new is finite
     #    and you never compute -inf - -inf.)
     # 4. PASS 2: loop over tiles again, load, and store `tl.exp(tile - m) / l`.
-    pass
+
+    
+    row = tl.program_id(0)
+    in_row_ptr = input_ptr + row * input_row_stride
+    out_row_ptr = output_ptr + row * output_row_stride
+   
+    m = tl.full((), -float("inf"), tl.float32) 
+    l = tl.full((), 0.0, tl.float32)  
+
+    # PASS 1: one sweep to find the final max and the normalizer.
+    for start in range(0, n_cols, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < n_cols
+        tile = tl.load(in_row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        m_new = tl.maximum(m, tl.max(tile, axis=0))
+        # Rescale the old sum to the new max, then add this tile.
+        l = l * tl.exp(m - m_new) + tl.sum(tl.exp(tile - m_new), axis=0)
+        m = m_new
+
+    # PASS 2: now m and l are final, so normalize and write.
+    for start in range(0, n_cols, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < n_cols
+        tile = tl.load(in_row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        tl.store(out_row_ptr + cols, tl.exp(tile - m) / l, mask=mask)
 
 
 def triton_online_softmax(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
@@ -197,7 +250,13 @@ def triton_online_softmax(x: torch.Tensor, block_size: int = 128) -> torch.Tenso
     n_rows, n_cols = x.shape
     output = torch.empty_like(x)
     # TODO 6: launch `online_softmax_kernel[(n_rows,)](...)` with BLOCK_SIZE=block_size, then return output.
-    raise NotImplementedError("Launch online_softmax_kernel")
+
+    # ---- DRAFT ------------------------------------------------------------
+    online_softmax_kernel[(n_rows,)](
+        x, output, x.stride(0), output.stride(0), n_cols, BLOCK_SIZE=block_size,
+    )
+    
+    return output
 
 
 # =============================================================================
@@ -253,6 +312,7 @@ def paged_gather_kernel(
     # 7. `vals = tl.load(src, mask=emask, other=0.0)`
     # 8. `tl.store(out_ptr + seq * stride_out_seq + t * stride_out_tok + e, vals, mask=emask)`
     #    (Padding positions are left as the zeros the host wrapper pre-filled.)
+    
     pass
 
 

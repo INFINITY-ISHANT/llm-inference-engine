@@ -102,7 +102,30 @@ def naive_greedy_generate(
     #   - Doing one sync at the end (not one per step) keeps the GPU busy.
     #   - Record `ttft_ms` = step 0 (prefill + first token).
     #   - Record `decode_ms` = sum of steps 1 .. max_new_tokens - 1.
-    raise NotImplementedError("Implement naive_greedy_generate")
+
+    
+    cur_ids = input_ids
+    events = [] # One (start, end) event pair per step.
+
+    for _ in range(max_new_tokens):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+
+        start.record()
+        logits = model(input_ids=cur_ids, use_cache=False).logits  # (1, seq, vocab)
+        next_token = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)  # (1, 1)
+        end.record()
+
+        events.append((start, end))
+        cur_ids = torch.cat([cur_ids, next_token], dim=-1)
+
+    # ONE sync at the end: wait for every queued kernel, then read the events.
+    torch.cuda.synchronize()
+    step_ms = [s.elapsed_time(e) for s, e in events]
+
+    ttft_ms = step_ms[0]
+    decode_ms = sum(step_ms[1:])
+    return cur_ids, ttft_ms, decode_ms, step_ms
 
 
 def first_divergence(a: torch.Tensor, b: torch.Tensor) -> int:
