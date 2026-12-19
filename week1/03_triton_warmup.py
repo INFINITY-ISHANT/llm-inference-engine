@@ -251,7 +251,7 @@ def triton_online_softmax(x: torch.Tensor, block_size: int = 128) -> torch.Tenso
     output = torch.empty_like(x)
     # TODO 6: launch `online_softmax_kernel[(n_rows,)](...)` with BLOCK_SIZE=block_size, then return output.
 
-    # ---- DRAFT ------------------------------------------------------------
+    
     online_softmax_kernel[(n_rows,)](
         x, output, x.stride(0), output.stride(0), n_cols, BLOCK_SIZE=block_size,
     )
