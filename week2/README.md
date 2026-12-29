@@ -6,4 +6,6 @@
 
 - `pytest -q` for block manager, scheduler, and kernel reference tests.
 - `QWEN3_TEST_MODEL=Qwen/Qwen3-0.6B pytest -q tests/test_model_runner_integration.py` on a GPU with cached weights.
+- `QWEN3_TEST_MODEL=Qwen/Qwen3-8B pytest -q tests/test_model_runner_integration.py` on the approved GPU node with cached weights.
+- Both integration gates load the model in float32 and compare prefill/decode logits plus greedy generation against Hugging Face.
 - Use the Prajna guide for offline model setup and submit GPU-node runs through SLURM.

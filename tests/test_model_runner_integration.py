@@ -1,7 +1,7 @@
 """Optional Qwen3 integration gate for the paged model runner.
 
-Run explicitly with ``QWEN3_TEST_MODEL=Qwen/Qwen3-0.6B pytest -q`` on a GPU
-where the model weights are already cached.
+Run explicitly with ``QWEN3_TEST_MODEL=Qwen/Qwen3-0.6B`` or
+``QWEN3_TEST_MODEL=Qwen/Qwen3-8B`` on a GPU where the weights are cached.
 """
 
 import os
