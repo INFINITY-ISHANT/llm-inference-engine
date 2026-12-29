@@ -120,3 +120,9 @@ def test_reference_and_kernel_drop_in_entry_points_match():
     assert tuple(inspect.signature(paged_attention_decode).parameters) == tuple(
         inspect.signature(paged_attention_decode_kernel).parameters
     )
+
+
+def test_paged_kernel_rejects_non_power_of_two_tile_before_cuda_dispatch():
+    q, k_pool, v_pool, block_tables, lens = _make_case((1,))
+    with pytest.raises(ValueError, match="positive power of two"):
+        paged_attention_decode_triton(q, k_pool, v_pool, block_tables, lens, 1.0, block_n=24)

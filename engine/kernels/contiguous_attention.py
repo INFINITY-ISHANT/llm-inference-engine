@@ -90,6 +90,8 @@ def contiguous_attention_decode_triton(
     block_n: int = 32,
 ) -> torch.Tensor:
     """Run one Triton program per sequence/query head over contiguous KV."""
+    if block_n <= 0 or block_n & (block_n - 1):
+        raise ValueError("block_n must be a positive power of two")
     if any(not tensor.is_cuda for tensor in (q, k_cache, v_cache, context_lens)):
         raise ValueError("all contiguous attention inputs must be CUDA tensors")
     if q.ndim != 3:
@@ -114,8 +116,8 @@ def contiguous_attention_decode_triton(
         raise ValueError("q and KV caches must have the same head_dim")
     if num_q_heads == 0 or num_kv_heads == 0 or num_q_heads % num_kv_heads:
         raise ValueError("num_q_heads must be divisible by num_kv_heads")
-    if max_context == 0 or block_n <= 0:
-        raise ValueError("max_context and block_n must be positive")
+    if max_context == 0:
+        raise ValueError("max_context must be positive")
 
     output = torch.empty_like(q)
     _contiguous_attention_decode_kernel[(num_seqs, num_q_heads)](

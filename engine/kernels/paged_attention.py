@@ -109,6 +109,8 @@ def paged_attention_decode_triton(
     The signature and layout match ``INTERFACES.md``. K/V for the new token
     must already be present in the pools, and ``context_lens`` must include it.
     """
+    if block_n <= 0 or block_n & (block_n - 1):
+        raise ValueError("block_n must be a positive power of two")
     if not q.is_cuda:
         raise ValueError("q must be a CUDA tensor")
     if any(not tensor.is_cuda for tensor in (k_pool, v_pool, block_tables, context_lens)):
@@ -139,9 +141,6 @@ def paged_attention_decode_triton(
         raise ValueError("q, block_tables, and context_lens must have matching sequence counts")
     if num_blocks == 0 or page_size == 0 or block_tables.shape[1] == 0:
         raise ValueError("KV pools and block_tables must have non-empty page dimensions")
-    if block_n <= 0:
-        raise ValueError("block_n must be positive")
-
     output = torch.empty_like(q)
     block_d = triton.next_power_of_2(head_dim)
     _paged_attention_decode_kernel[(num_seqs, num_q_heads)](

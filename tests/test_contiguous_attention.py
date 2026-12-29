@@ -76,6 +76,12 @@ def test_contiguous_reference_and_kernel_have_same_entry_signature():
     )
 
 
+def test_contiguous_kernel_rejects_non_power_of_two_tile_before_cuda_dispatch():
+    q, k_cache, v_cache, lens = _make_case((1,))
+    with pytest.raises(ValueError, match="positive power of two"):
+        contiguous_attention_decode_triton(q, k_cache, v_cache, lens, 1.0, block_n=24)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton attention comparison requires CUDA")
 def test_contiguous_and_paged_kernels_match_for_same_kv():
     context_lens = (1, 17, 64)
