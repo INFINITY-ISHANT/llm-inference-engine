@@ -172,3 +172,15 @@ def paged_attention_decode_triton(
         BLOCK_D=block_d,
     )
     return output
+
+
+def paged_attention_decode(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Drop-in kernel implementation with the reference function's signature."""
+    return paged_attention_decode_triton(q, k_pool, v_pool, block_tables, context_lens, scale)

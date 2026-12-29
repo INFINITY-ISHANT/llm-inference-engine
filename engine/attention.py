@@ -5,6 +5,54 @@ import math
 import torch
 
 
+def contiguous_attention_decode_reference(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    context_lens: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Pure-PyTorch GQA decode over contiguous per-sequence KV caches.
+
+    Args:
+        q: ``(num_seqs, num_q_heads, head_dim)``.
+        k_cache: ``(num_seqs, num_kv_heads, max_context, head_dim)``.
+        v_cache: Same layout as ``k_cache``.
+        context_lens: ``(num_seqs,)`` lengths including the query token's K/V.
+        scale: Attention scale, normally ``head_dim ** -0.5``.
+    """
+    if q.ndim != 3:
+        raise ValueError(f"q must have rank 3, got shape {tuple(q.shape)}")
+    if k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
+        raise ValueError("k_cache and v_cache must have the same rank-4 shape")
+    if context_lens.ndim != 1:
+        raise ValueError("context_lens must have rank 1")
+
+    num_seqs, num_q_heads, head_dim = q.shape
+    cache_seqs, num_kv_heads, max_context, cache_head_dim = k_cache.shape
+    if cache_seqs != num_seqs or context_lens.numel() != num_seqs:
+        raise ValueError("q, KV caches, and context_lens must have matching sequence counts")
+    if cache_head_dim != head_dim:
+        raise ValueError("q and KV caches must have the same head_dim")
+    if num_kv_heads == 0 or num_q_heads % num_kv_heads:
+        raise ValueError("num_q_heads must be divisible by num_kv_heads")
+
+    n_rep = num_q_heads // num_kv_heads
+    outputs = []
+    for seq_idx in range(num_seqs):
+        context_len = int(context_lens[seq_idx].item())
+        if context_len < 1 or context_len > max_context:
+            raise ValueError(
+                f"sequence {seq_idx} context length {context_len} is outside [1, {max_context}]"
+            )
+        keys = k_cache[seq_idx, :, :context_len].repeat_interleave(n_rep, dim=0).float()
+        values = v_cache[seq_idx, :, :context_len].repeat_interleave(n_rep, dim=0).float()
+        scores = torch.einsum("hd,hkd->hk", q[seq_idx].float(), keys) * scale
+        probabilities = torch.softmax(scores, dim=-1)
+        outputs.append(torch.einsum("hk,hkd->hd", probabilities, values).to(q.dtype))
+    return torch.stack(outputs, dim=0)
+
+
 def paged_attention_decode_reference(
     q: torch.Tensor,
     k_pool: torch.Tensor,
@@ -81,6 +129,18 @@ def paged_attention_decode_reference(
         outputs.append(torch.einsum("hk,hkd->hd", probabilities, values).to(q.dtype))
 
     return torch.stack(outputs, dim=0)
+
+
+def paged_attention_decode(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Default paged decode entry point, backed by the PyTorch reference."""
+    return paged_attention_decode_reference(q, k_pool, v_pool, block_tables, context_lens, scale)
 
 
 def paged_attention_reference(

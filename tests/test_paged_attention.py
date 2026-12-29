@@ -1,12 +1,14 @@
 """Correctness checks for the PyTorch and Triton paged attention paths."""
 
 import math
+import inspect
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from engine.attention import paged_attention_decode_reference, paged_attention_reference
+from engine.attention import paged_attention_decode, paged_attention_decode_reference, paged_attention_reference
+from engine.kernels.paged_attention import paged_attention_decode as paged_attention_decode_kernel
 from engine.kernels.paged_attention import paged_attention_decode_triton
 
 
@@ -87,9 +89,13 @@ def test_paged_attention_multi_token_reference_uses_offset_causal_mask():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton paged attention requires CUDA")
-@pytest.mark.parametrize("context_lens", [(1,), (1, 15, 16, 17, 32, 33)])
+@pytest.mark.parametrize("context_lens", [(1,), (1, 15, 16, 17, 63, 64, 65, 257)])
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_triton_paged_attention_matches_fp32_reference(context_lens, head_dim):
+@pytest.mark.parametrize("block_n", [16, 32, 64])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_triton_paged_attention_matches_reference_across_dtypes_and_tiles(
+    context_lens, head_dim, block_n, dtype
+):
     q, k_pool, v_pool, block_tables, lens = _make_case(
         context_lens,
         num_q_heads=16,
@@ -97,10 +103,20 @@ def test_triton_paged_attention_matches_fp32_reference(context_lens, head_dim):
         head_dim=head_dim,
         device="cuda",
     )
+    q, k_pool, v_pool = (tensor.to(dtype) for tensor in (q, k_pool, v_pool))
     expected = paged_attention_decode_reference(
         q, k_pool, v_pool, block_tables, lens, scale=head_dim ** -0.5
     )
     actual = paged_attention_decode_triton(
-        q, k_pool, v_pool, block_tables, lens, scale=head_dim ** -0.5
+        q, k_pool, v_pool, block_tables, lens, scale=head_dim ** -0.5, block_n=block_n
     )
-    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+    if dtype == torch.float32:
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+    else:
+        torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
+
+
+def test_reference_and_kernel_drop_in_entry_points_match():
+    assert tuple(inspect.signature(paged_attention_decode).parameters) == tuple(
+        inspect.signature(paged_attention_decode_kernel).parameters
+    )
