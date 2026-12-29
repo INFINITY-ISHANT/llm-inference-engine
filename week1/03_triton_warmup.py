@@ -72,7 +72,12 @@ def add_kernel(
     # 3. Create a bounds mask `mask = offsets < n_elements`.
     # 4. Load x and y with `tl.load(..., mask=mask)`.
     # 5. Compute `output = x + y` and write back with `tl.store(..., mask=mask)`.
-    pass
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0.0)
+    tl.store(output_ptr + offsets, x + y, mask=mask)
 
 
 def triton_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -84,11 +89,9 @@ def triton_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     output = torch.empty_like(x)
     n_elements = output.numel()
 
-    # TODO 2:
-    # Define `grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)`
-    # and launch `add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)`.
-    # Do not forget to `return output`.
-    raise NotImplementedError("Launch add_kernel inside triton_add")
+    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
+    return output
 
 
 # =============================================================================
@@ -125,7 +128,16 @@ def fused_softmax_kernel(
     # 5. Subtract `tl.max(row, axis=0)` for numerical stability.
     # 6. Compute `numerator = tl.exp(row_minus_max)` and `denominator = tl.sum(numerator, axis=0)`.
     # 7. Store `numerator / denominator` to `output_ptr + row_idx * output_row_stride + col_offsets`.
-    pass
+    row_idx = tl.program_id(0)
+    row_start_ptr = input_ptr + row_idx * input_row_stride
+    col_offsets = tl.arange(0, BLOCK_SIZE)
+    mask = col_offsets < n_cols
+    row = tl.load(row_start_ptr + col_offsets, mask=mask, other=-float("inf"))
+    row_minus_max = row - tl.max(row, axis=0)
+    numerator = tl.exp(row_minus_max)
+    denominator = tl.sum(numerator, axis=0)
+    output_row_ptr = output_ptr + row_idx * output_row_stride
+    tl.store(output_row_ptr + col_offsets, numerator / denominator, mask=mask)
 
 
 def triton_softmax(x: torch.Tensor) -> torch.Tensor:
@@ -138,11 +150,10 @@ def triton_softmax(x: torch.Tensor) -> torch.Tensor:
     BLOCK_SIZE = triton.next_power_of_2(n_cols)
     output = torch.empty_like(x)
 
-    # TODO 4:
-    # Launch `fused_softmax_kernel[(n_rows,)](...)` with appropriate strides and BLOCK_SIZE.
-    # Pass `x.stride(0)` and `output.stride(0)` as the row strides.
-    # Hint: tune `num_warps` (e.g., 4 or 8) if you want to explore occupancy.
-    raise NotImplementedError("Launch fused_softmax_kernel inside triton_softmax")
+    fused_softmax_kernel[(n_rows,)](
+        x, output, x.stride(0), output.stride(0), n_cols, BLOCK_SIZE=BLOCK_SIZE
+    )
+    return output
 
 
 # =============================================================================
@@ -187,7 +198,27 @@ def online_softmax_kernel(
     #    (The first tile always has at least one real column, so m_new is finite
     #    and you never compute -inf - -inf.)
     # 4. PASS 2: loop over tiles again, load, and store `tl.exp(tile - m) / l`.
-    pass
+    row_idx = tl.program_id(0)
+    input_row_ptr = input_ptr + row_idx * input_row_stride
+    output_row_ptr = output_ptr + row_idx * output_row_stride
+    offsets = tl.arange(0, BLOCK_SIZE)
+    m = -float("inf")
+    l = 0.0
+
+    for start in range(0, n_cols, BLOCK_SIZE):
+        cols = start + offsets
+        mask = cols < n_cols
+        tile = tl.load(input_row_ptr + cols, mask=mask, other=-float("inf"))
+        m_new = tl.maximum(m, tl.max(tile, axis=0))
+        l = l * tl.exp(m - m_new) + tl.sum(tl.exp(tile - m_new), axis=0)
+        m = m_new
+
+    for start in range(0, n_cols, BLOCK_SIZE):
+        cols = start + offsets
+        mask = cols < n_cols
+        tile = tl.load(input_row_ptr + cols, mask=mask, other=-float("inf"))
+        probs = tl.exp(tile - m) / l
+        tl.store(output_row_ptr + cols, probs, mask=mask)
 
 
 def triton_online_softmax(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
@@ -196,8 +227,10 @@ def triton_online_softmax(x: torch.Tensor, block_size: int = 128) -> torch.Tenso
     assert x.ndim == 2, "Input must be a 2D tensor."
     n_rows, n_cols = x.shape
     output = torch.empty_like(x)
-    # TODO 6: launch `online_softmax_kernel[(n_rows,)](...)` with BLOCK_SIZE=block_size, then return output.
-    raise NotImplementedError("Launch online_softmax_kernel")
+    online_softmax_kernel[(n_rows,)](
+        x, output, x.stride(0), output.stride(0), n_cols, BLOCK_SIZE=block_size
+    )
+    return output
 
 
 # =============================================================================
@@ -253,7 +286,21 @@ def paged_gather_kernel(
     # 7. `vals = tl.load(src, mask=emask, other=0.0)`
     # 8. `tl.store(out_ptr + seq * stride_out_seq + t * stride_out_tok + e, vals, mask=emask)`
     #    (Padding positions are left as the zeros the host wrapper pre-filled.)
-    pass
+    seq = tl.program_id(0)
+    t = tl.program_id(1)
+    ctx = tl.load(context_lens_ptr + seq)
+    limit = tl.where(t < ctx, row_elems, 0)
+    logical_block = tl.minimum(t // PAGE, max_blocks - 1)
+    slot = t % PAGE
+    phys = tl.load(
+        block_table_ptr + seq * stride_bt_seq + logical_block
+    ).to(tl.int64)
+    e = tl.arange(0, BLOCK_E)
+    emask = e < limit
+    src = pool_ptr + phys * stride_pool_block + slot * stride_pool_slot + e
+    vals = tl.load(src, mask=emask, other=0.0)
+    dst = out_ptr + seq * stride_out_seq + t * stride_out_tok + e
+    tl.store(dst, vals, mask=emask)
 
 
 def triton_paged_gather(
@@ -273,10 +320,22 @@ def triton_paged_gather(
     num_seqs, max_blocks = block_table.shape
     row_elems = kv_heads * head_dim
     out = torch.zeros(num_seqs, max_ctx, kv_heads, head_dim, device=pool.device, dtype=pool.dtype)
-    # TODO 8: launch with grid (num_seqs, max_ctx), PAGE=page, BLOCK_E=triton.next_power_of_2(row_elems).
-    # `out` is contiguous, so stride_out_seq = max_ctx * row_elems and stride_out_tok = row_elems.
-    # Then `return out`.
-    raise NotImplementedError("Launch paged_gather_kernel")
+    paged_gather_kernel[(num_seqs, max_ctx)](
+        pool,
+        block_table,
+        context_lens,
+        out,
+        max_blocks,
+        row_elems,
+        pool.stride(0),
+        pool.stride(1),
+        block_table.stride(0),
+        max_ctx * row_elems,
+        row_elems,
+        PAGE=page,
+        BLOCK_E=triton.next_power_of_2(row_elems),
+    )
+    return out
 
 
 def reference_paged_gather(pool, block_table, context_lens, max_ctx):
