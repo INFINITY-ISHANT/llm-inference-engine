@@ -1,8 +1,23 @@
 # AGENTS.md - Instructions for this Repository
 
-Project: **High-Throughput LLM Inference Engine (From Scratch)**. We are building a fast, single-GPU LLM inference engine in PyTorch + Triton for `Qwen/Qwen3-8B`, using `Qwen/Qwen3-0.6B` for debugging. See `README.md` for the roadmap (Weeks 1-6), `week1/README.md` for checkpoint details, and `INTERFACES.md` for the contracts every module must follow.
+Project: **High-Throughput LLM Inference Engine (From Scratch)**. We are building a fast, single-GPU LLM inference engine in PyTorch + Triton for `Qwen/Qwen3-8B`, using `Qwen/Qwen3-0.6B` for debugging. The six-week roadmap PDF is the baseline for the schedule, pod responsibilities, and weekly gates. See `README.md` for the project overview, `week1/README.md` for checkpoint details, and `INTERFACES.md` for the contracts every module must follow.
 
-If anything in the older 6-week roadmap PDF conflicts with `README.md`, `AGENTS.md`, or `INTERFACES.md`, follow the Markdown files as the source of truth.
+## Roadmap authority
+
+- Follow the six-week roadmap PDF for project phases, pod assignments, and weekly deliverables. If its schedule or pod scope differs from the summary in `README.md`, the PDF is the baseline; update `README.md` to match it rather than silently changing the plan.
+- `INTERFACES.md` remains the source of truth for module signatures, tensor layouts, and technical contracts. Keep the roadmap's deliverables compatible with those interfaces; propose contract changes through the review process in `INTERFACES.md`.
+- `AGENTS.md` defines repository workflow, environment, correctness, and contribution rules. It does not reschedule or remove roadmap pod deliverables.
+
+### Week 2 pod deliverables
+
+The Week 2 goal is to lock a complete end-to-end working engine before writing complex kernels. Work proceeds in parallel across pods, each on its own pod-named branch:
+
+- **Engine Core pod:** implement `BlockManager` with fixed-size KV pages (for example, 16 tokens per block), a prefill/decode continuous-batching scheduler, and a clean Qwen3 runner that loads weights from safetensors.
+- **Triton Attention pod:** first provide a pure-PyTorch PagedAttention reference so Engine Core runs immediately; then draft the Triton GQA decode-kernel layout.
+- **Quantization pod:** build an offline per-channel INT8 (or group-wise INT4) weight quantizer for Qwen3 linear layers and verify that dequantized weights preserve greedy-generation quality.
+- **Speculative Decoding pod:** build a standalone PyTorch draft-and-verify prototype using Qwen3-0.6B as draft and Qwen3-8B as target (or an EAGLE head, if available); measure acceptance rate and verify exact distribution matching.
+- **Benchmarks & Infra pod:** add automated multi-request tests with mixed prompt lengths and finish times, verifying continuous-batching outputs against single-request outputs.
+- **Week 2 gate:** the custom engine serves concurrent requests with paged KV cache and continuous batching, and passes the correctness gates on Qwen3-0.6B and Qwen3-8B. Each pod writes a one-paragraph definition of done before the week and reports its gate evidence.
 
 ## Repo layout
 
@@ -12,7 +27,7 @@ If anything in the older 6-week roadmap PDF conflicts with `README.md`, `AGENTS.
 - `engine/` - reusable library code (model runner, KV cache, block manager, scheduler, kernels). Modules here must have importable names (no leading digits).
 - `week1/` scripts are thin drivers and learning skeletons. Once a piece is finished, move the reusable part into `engine/` and import it from there.
 - `tests/` - pytest suite. Any function with a correctness gate in a script should also have a test here.
-- Weeks 2-6 (scheduler, PagedAttention kernel, CUDA graphs, W8A16 quantization, draft-model speculative decoding, vLLM benchmarks) are planned, not started.
+- Week 2 Engine Core and Triton Attention work is merged; Quantization, Speculative Decoding, and Benchmarks & Infra Week 2 deliverables remain separate pod work. Follow the roadmap PDF for later-week scope and sequencing.
 
 ## Environment and commands
 
@@ -34,7 +49,7 @@ If anything in the older 6-week roadmap PDF conflicts with `README.md`, `AGENTS.
 
 ## Conventions and gotchas
 
-- Default model for local work is `Qwen/Qwen3-0.6B`. `Qwen3-8B` is used at the Week 2 end-to-end gate, the Week 4 quantization gate, and for the final Week 6 benchmarks. Everything else runs on 0.6B.
+- Default model for local work is `Qwen/Qwen3-0.6B`. `Qwen3-8B` is used at the Week 2 end-to-end gate, as the speculative-decoding target, and for final benchmarks; use it for quantization validation wherever required by the roadmap. Everything else runs on 0.6B.
 - **Precision policy.** Exact token-match gates run in **float32**. In bfloat16/float16, matmul reduction order depends on tensor shape, so two correct implementations can flip a near-tied argmax. In half precision we compare logits with a tolerance and report the first divergence index; we do not assert on exact tokens. This also applies to "continuous batching output equals single-request output".
 - Greedy decoding (`torch.argmax`) only in correctness paths. Do not switch to sampling there.
 - Reference generation must use `min_new_tokens=max_new_tokens`, an explicit `attention_mask`, and cleared sampling flags (`temperature=None, top_p=None, top_k=None`) so it never stops early at EOS and does not spam warnings on Qwen3's default generation config.
